@@ -199,6 +199,16 @@ export function SettingsView({
         <span>检索用渲染器语义提取标题（默认开启；引号/列表内的标题也能搜到。若手机端较慢可关回旧算法）</span>
       </label>
 
+      <label class="field field--row">
+        <input
+          type="checkbox"
+          checked={form.backlinksEnabled}
+          disabled={!loaded}
+          onChange={bindCheck('backlinksEnabled')}
+        />
+        <span>显示反向链接（默认开启；在笔记末尾列出其他笔记对它的引用）</span>
+      </label>
+
       {onCheckUpdates && (
         <div class="field">
           <span class="field__label">应用版本与更新</span>

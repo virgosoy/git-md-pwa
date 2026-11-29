@@ -31,6 +31,8 @@ export interface AppSettings {
   renderMermaid: boolean
   /** 标题抽取用 markdown-it token 流（默认开；关=旧逐行正则）。更快但漏容器内标题 */
   betterHeadingExtract: boolean
+  /** 显示反向链接（默认开；关=不抽内链、不建索引、阅读器不渲染区块） */
+  backlinksEnabled: boolean
   /** 单篇 TOC 固定偏好：开=点目录条目后面板保持展开；全局存储，默认关 */
   tocPinned: boolean
   /** 最近已提示过的新版本串（Q8：同版本只提示一次；设备本地） */
@@ -48,6 +50,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   renderMath: false,
   renderMermaid: false,
   betterHeadingExtract: true,
+  backlinksEnabled: true,
   tocPinned: false,
   lastPromptedVersion: ''
 }

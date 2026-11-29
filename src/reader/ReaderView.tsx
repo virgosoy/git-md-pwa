@@ -14,6 +14,7 @@ import type { HeadingAnchor } from '../search'
 import { classifyLink, resolveNotePath } from './links'
 import { wireAssets } from '../assets/wire'
 import type { AssetLoader } from '../assets/wire'
+import type { BacklinkSource } from '../notes/backlinks'
 import { applyFind, setCurrentMark, clearMarks } from './find'
 import type { ResolvedTheme } from '../theme/theme'
 import highlightDarkCss from 'highlight.js/styles/github-dark.css?raw'
@@ -107,7 +108,70 @@ const baseNoteCss = `
   background: var(--find-hit-current, var(--accent, #3f83f8));
   color: var(--on-accent, #fff);
 }
+/* 29：反向链接区块（.md-body 之外，随阅读器一起滚动；不参与 TOC/查找/标题锚点） */
+.backlinks {
+  border-top: 1px solid var(--border, #3f3f46);
+  margin: 0 1rem 2rem;
+  padding-top: 0.75rem;
+}
+.backlinks__title {
+  font-size: 0.9rem;
+  color: var(--muted, #a1a1aa);
+  margin: 0 0 0.35rem;
+}
+.backlinks__list { list-style: none; margin: 0; padding: 0; }
+.backlinks__item {
+  display: block; width: 100%; text-align: left; background: none; border: 0;
+  color: var(--fg, #e4e4e7); font: inherit; font-size: 0.9rem;
+  padding: 0.4rem 0; cursor: pointer;
+}
+.backlinks__path { display: block; color: var(--accent, #3f83f8); overflow-wrap: break-word; }
+.backlinks__texts {
+  display: block; color: var(--muted, #a1a1aa); font-size: 0.8rem;
+  margin-top: 0.1rem; overflow-wrap: break-word;
+}
 `
+
+/**
+ * 29 · 装配反向链接区块到 shadow 宿主内、正文之后。
+ * 路径/文本一律 textContent 写入（笔记内容按不可信处理），点击打开来源笔记。
+ */
+function appendBacklinksSection(
+  shadowEl: ShadowRoot,
+  backlinks: ReadonlyArray<BacklinkSource>,
+  onOpen: (path: string) => void
+): void {
+  if (backlinks.length === 0) return
+  const section = document.createElement('section')
+  section.className = 'backlinks'
+  const title = document.createElement('h2')
+  title.className = 'backlinks__title'
+  title.textContent = `反向链接（${backlinks.length}）`
+  const list = document.createElement('ul')
+  list.className = 'backlinks__list'
+  for (const source of backlinks) {
+    const li = document.createElement('li')
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'backlinks__item'
+    const pathEl = document.createElement('span')
+    pathEl.className = 'backlinks__path'
+    pathEl.textContent = source.sourcePath
+    btn.appendChild(pathEl)
+    if (source.texts.length > 0) {
+      const textsEl = document.createElement('span')
+      textsEl.className = 'backlinks__texts'
+      textsEl.textContent = source.texts.join('｜')
+      btn.appendChild(textsEl)
+    }
+    btn.addEventListener('click', () => onOpen(source.sourcePath))
+    li.appendChild(btn)
+    list.appendChild(li)
+  }
+  section.appendChild(title)
+  section.appendChild(list)
+  shadowEl.appendChild(section)
+}
 
 /**
  * 08 · 装配浮动 TOC（按钮 + 层级面板）到 shadow（宿主内）。
@@ -256,6 +320,8 @@ function attachTocChrome(
 export interface ReaderViewProps {
   path: string
   content: string
+  /** 29 · 反向链接：引用当前笔记的来源（按来源路径升序；空数组/缺省不渲染区块） */
+  backlinks?: BacklinkSource[]
   /** 装配时还原的阅读位置（打开时从阅读存储读取） */
   initialScrollTop?: number
   /**
@@ -290,9 +356,13 @@ export interface ReaderViewProps {
   onScroll?: (scrollTop: number) => void
 }
 
+/** 稳定的空引用（避免每次渲染生成新数组触发 shadow 重建） */
+const NO_BACKLINKS: BacklinkSource[] = []
+
 export function ReaderView({
   path,
   content,
+  backlinks = NO_BACKLINKS,
   initialScrollTop = 0,
   initialAnchor,
   onAnchorMiss,
@@ -470,6 +540,7 @@ export function ReaderView({
       }
       if (!alive || pathRef.current !== path) return
       mdBody.innerHTML = html
+      appendBacklinksSection(shadowEl, backlinks, (p) => openRef.current(p))
       if (assetLoader)
         void wireAssets(shadowEl, path, assetLoader, { autoDownload: autoDownloadAssets })
       // 07b：Mermaid 装配（异步按需加载；alive+pathRef 守卫，切走不写回旧图）
@@ -514,7 +585,7 @@ export function ReaderView({
       alive = false
       detachToc()
     }
-  }, [path, content, initialScrollTop, assetLoader, refreshToken, autoDownloadAssets, renderMath, renderMermaid, showToc])
+  }, [path, content, backlinks, initialScrollTop, assetLoader, refreshToken, autoDownloadAssets, renderMath, renderMermaid, showToc])
 
   // 25 · 主题切换只换代码高亮样式表，不重渲染正文（避免重新装配资源 / TOC）。
   useLayoutEffect(() => {

@@ -651,6 +651,97 @@ describe('ReaderView 单篇查找（09）', () => {
   })
 })
 
+// 29 · 反向链接：正文末尾（.md-body 外）列出引用当前笔记的来源
+describe('ReaderView 反向链接（票 29）', () => {
+  afterEach(() => {
+    document.body.innerHTML = ''
+  })
+
+  const NOTE = '# T\n\n正文'
+
+  function sectionTexts(c: HTMLElement): string[] {
+    return [...shadowOf(c).querySelectorAll('.backlinks__item')].map(
+      (el) => el.textContent ?? ''
+    )
+  }
+
+  it('有条目 → .md-body 外出现区块，标题带来源数；路径与去重文本分行展示', async () => {
+    const c = mount(
+      <ReaderView
+        path="docs/b.md"
+        content={NOTE}
+        backlinks={[
+          { sourcePath: 'a.md', texts: ['甲', '乙'] },
+          { sourcePath: 'docs/c.md', texts: ['见 b'] }
+        ]}
+        onOpenNote={() => {}}
+      />
+    )
+    await flush()
+    const root = shadowOf(c)
+    const section = root.querySelector('.backlinks') as HTMLElement
+
+    expect(section).toBeTruthy()
+    // 区块在 .md-body 之外：不参与单篇 TOC / 查找 / 标题锚点
+    expect(root.querySelector('.md-body')?.contains(section)).toBe(false)
+    expect(section.querySelector('.backlinks__title')?.textContent).toBe('反向链接（2）')
+    expect(sectionTexts(c)).toEqual(['a.md甲｜乙', 'docs/c.md见 b'])
+  })
+
+  it('点条目 → onOpenNote(来源路径)', async () => {
+    let opened = ''
+    const c = mount(
+      <ReaderView
+        path="docs/b.md"
+        content={NOTE}
+        backlinks={[{ sourcePath: 'a.md', texts: ['甲'] }]}
+        onOpenNote={(p) => (opened = p)}
+      />
+    )
+    await flush()
+    ;(shadowOf(c).querySelector('.backlinks__item') as HTMLElement).click()
+    expect(opened).toBe('a.md')
+  })
+
+  it('无条目 → 不渲染区块（不显示「暂无」）', async () => {
+    const c = mount(
+      <ReaderView path="docs/b.md" content={NOTE} backlinks={[]} onOpenNote={() => {}} />
+    )
+    await flush()
+    expect(shadowOf(c).querySelector('.backlinks')).toBeNull()
+    expect(shadowOf(c).querySelector('.backlinks__title')).toBeNull()
+  })
+
+  it('条目变化（开关关闭）→ 区块即时消失；再开启即时出现', async () => {
+    const c = mount(
+      <ReaderView
+        path="docs/b.md"
+        content={NOTE}
+        backlinks={[{ sourcePath: 'a.md', texts: ['甲'] }]}
+        onOpenNote={() => {}}
+      />
+    )
+    await flush()
+    expect(shadowOf(c).querySelector('.backlinks')).toBeTruthy()
+
+    render(<ReaderView path="docs/b.md" content={NOTE} backlinks={[]} onOpenNote={() => {}} />, c)
+    await flush()
+    expect(shadowOf(c).querySelector('.backlinks')).toBeNull()
+
+    render(
+      <ReaderView
+        path="docs/b.md"
+        content={NOTE}
+        backlinks={[{ sourcePath: 'a.md', texts: ['甲'] }]}
+        onOpenNote={() => {}}
+      />,
+      c
+    )
+    await flush()
+    expect(shadowOf(c).querySelector('.backlinks')).toBeTruthy()
+  })
+})
+
 // 票 21：主页搜索结果点标题行 → 打开笔记并跳到该标题
 describe('初始锚点跳转（票 21）', () => {
   afterEach(() => {

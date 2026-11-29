@@ -104,6 +104,46 @@ describe('SettingsView 资源自动下载开关（23）', () => {
   })
 })
 
+describe('SettingsView 反向链接开关（29）', () => {
+  beforeEach(async () => {
+    await wipeDb()
+  })
+  afterEach(() => {
+    document.body.innerHTML = ''
+    vi.unstubAllGlobals()
+  })
+
+  it('默认勾选；位于「检索用渲染器语义提取标题」之后；取消并保存后落盘', async () => {
+    await saveSettings({ owner: 'me', repo: 'fixtures' })
+    installFakeCaches([])
+    const c = document.createElement('div')
+    document.body.appendChild(c)
+    render(<SettingsView onClose={() => {}} />, c)
+
+    const labels = [...c.querySelectorAll('label')]
+    const headingIdx = labels.findIndex((l) =>
+      (l.textContent ?? '').includes('检索用渲染器语义提取标题')
+    )
+    const label = labels.find((l) => (l.textContent ?? '').includes('显示反向链接'))
+    expect(label).toBeTruthy()
+    expect(labels.indexOf(label!)).toBe(headingIdx + 1)
+    expect(label!.textContent).toContain(
+      '显示反向链接（默认开启；在笔记末尾列出其他笔记对它的引用）'
+    )
+
+    const box = label!.querySelector('input[type="checkbox"]') as HTMLInputElement
+    await waitFor(() => !box.disabled)
+    expect(box.checked).toBe(true)
+
+    box.click()
+    await new Promise((r) => setTimeout(r, 0))
+    ;(c.querySelector('button[type="submit"]') as HTMLButtonElement).click()
+    await waitFor(() => (c.textContent ?? '').includes('已保存'))
+
+    expect((await loadSettings()).backlinksEnabled).toBe(false)
+  })
+})
+
 describe('SettingsView 回写开关（26）', () => {
   beforeEach(async () => {
     await wipeDb()

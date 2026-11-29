@@ -23,6 +23,8 @@ import {
 } from './write/draft'
 import type { DraftRecord } from './write/draft'
 import { NotesList } from './notes/NotesList'
+import { buildBacklinks } from './notes/backlinks'
+import type { BacklinkSource } from './notes/backlinks'
 import { buildIndex, searchNotes } from './search'
 import type { HeadingAnchor } from './search'
 import { SearchResults } from './search/SearchResults'
@@ -86,6 +88,9 @@ const NOTICE_AUTO_DISMISS_MS = 4000
 
 /** 「全下」逐项回填的防抖间隔（票 24：多个资源同时落地只重建一次 shadow） */
 const ASSET_REFRESH_DEBOUNCE_MS = 300
+
+/** 稳定的空反向链接（避免每次渲染生成新数组触发阅读器 shadow 重建） */
+const NO_BACKLINKS: BacklinkSource[] = []
 
 /** 新建失败文案：403/网络用固定提示，401 与其它沿用分类后的 message。 */
 function createFailureMessage(err: unknown): string {
@@ -182,11 +187,18 @@ export function App() {
   const newNoteDirs = useMemo(() => deriveDirectories(files), [files])
 
   // 标题+正文索引：内容或标题抽取模式（票 15 开关）变化才重算（591 篇×正文解析，不同步不重复跑）
+  // 29：反向链接开关打开时，同一次 parse 顺带抽内链；关闭时零额外解析。
+  const backlinksEnabled = settings?.backlinksEnabled ?? true
   const index = useMemo(
-    () => buildIndex(files, settings?.betterHeadingExtract === false ? 'regex' : 'token'),
-    [files, settings?.betterHeadingExtract]
+    () =>
+      buildIndex(files, settings?.betterHeadingExtract === false ? 'regex' : 'token', {
+        links: backlinksEnabled
+      }),
+    [files, settings?.betterHeadingExtract, backlinksEnabled]
   )
   const hits = useMemo(() => searchNotes(index, query), [index, query])
+  // 29：目标 path → 来源条目；随 files 变化自动重算（同步/保存/新建/清空镜像）
+  const backlinks = useMemo(() => buildBacklinks(index), [index])
   const [readerTick, setReaderTick] = useState(0)
   // 24 · 「全下」进行中：按钮置灰并显示「下载中…」。状态带笔记路径 + 批次序号：
   // 切走笔记后旧批次不再影响新笔记（不能用会与点击竞速的 path effect 来重置）。
@@ -864,6 +876,8 @@ export function App() {
   const canEditCurrent = writeUi && current != null
   const showDraftBanner = writeUi && current != null && currentDraft?.path === current.path
   const editorIsDirty = editor != null && editorDirty(editor)
+  // 29：只取当前笔记的条目；无条目传稳定空数组（阅读器不渲染区块）
+  const currentBacklinks = current ? backlinks.get(current.path) ?? NO_BACKLINKS : NO_BACKLINKS
 
   return (
     <div class="app">
@@ -983,6 +997,7 @@ export function App() {
               key={current.path}
               path={current.path}
               content={current.content}
+              backlinks={currentBacklinks}
               initialScrollTop={current.scrollTop}
               initialAnchor={current.anchor}
               onAnchorMiss={() => setNotice('未找到该标题，已从上次阅读位置打开')}

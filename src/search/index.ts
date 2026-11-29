@@ -5,6 +5,8 @@
 // 保留 regex 模式作为回退（设置开关 betterHeadingExtract=false 时用）。
 // 票 21：标题文本改取行内子 token 拼纯文本（与渲染后 textContent 对齐），供
 // 「点搜索结果标题 → 跳到该标题」按 level+text+nth 定位；regex 回退模式保持原文。
+// 票 29：反向链接与标题共用同一次 parse——buildIndex 可选同时产出内链（links:true），
+// 开关关闭时既不抽链接也不建反向索引。
 
 import MarkdownIt from 'markdown-it'
 import type { MarkdownIt as MarkdownItInstance } from 'markdown-it'
@@ -68,6 +70,59 @@ function inlinePlainText(
   return out.trim()
 }
 
+/** 行内 token 的最小结构（markdown-it Token 的子集，避免把整个 Token 类型带进模块） */
+interface InlineToken {
+  type: string
+  content: string
+  children?: ReadonlyArray<InlineToken> | null
+  attrGet?: (name: string) => string | number | null
+}
+
+/** 块级 token 的最小结构（parse 产物：inline 携带 children，attrGet 用于读 href） */
+interface BlockToken extends InlineToken {
+  tag: string
+}
+
+/** 一条 markdown 内链：markdown-it 规范化后的 href（未 decode）+ 链接纯文本（可能为空） */
+export interface InlineLink {
+  href: string
+  text: string
+}
+
+/** 从 inline token 的子 token 流里收 link_open…link_close（inline/reference link 都会归一成它） */
+function collectLinks(children: ReadonlyArray<InlineToken>, out: InlineLink[]): void {
+  for (let i = 0; i < children.length; i++) {
+    const open = children[i]
+    if (open.type !== 'link_open') continue
+    const href = open.attrGet?.('href')
+    if (typeof href !== 'string') continue
+    let text = ''
+    let j = i + 1
+    for (; j < children.length; j++) {
+      const child = children[j]
+      if (child.type === 'link_close') break
+      if (child.type === 'text' || child.type === 'code_inline') text += child.content
+    }
+    out.push({ href, text: text.trim() })
+    i = j
+  }
+}
+
+/** 从一次 parse 的 token 流抽内链（围栏/行内代码里不会产出 link_open，天然排除） */
+function linksFromTokens(tokens: ReadonlyArray<BlockToken>): InlineLink[] {
+  const out: InlineLink[] = []
+  for (const t of tokens) {
+    if (t.type === 'inline' && t.children) collectLinks(t.children, out)
+  }
+  return out
+}
+
+/** 抽一篇文章的全部 markdown 内链（独立入口；与 buildIndex 的 links:true 同口径） */
+export function extractRawLinks(content: string): InlineLink[] {
+  return linksFromTokens(indexMd.parse(content, {}))
+}
+
+
 /** 给抽取结果补 nth（同 level+text 的第几次出现，1 起）——渲染侧按同规则定位锚点 */
 function withNth(list: Array<{ level: number; text: string }>): Heading[] {
   const counts = new Map<string, number>()
@@ -79,8 +134,7 @@ function withNth(list: Array<{ level: number; text: string }>): Heading[] {
   })
 }
 
-function extractHeadingsToken(content: string): Heading[] {
-  const tokens = indexMd.parse(content, {})
+function headingsFromTokens(tokens: ReadonlyArray<BlockToken>): Heading[] {
   const out: Array<{ level: number; text: string }> = []
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i]
@@ -91,6 +145,10 @@ function extractHeadingsToken(content: string): Heading[] {
     }
   }
   return withNth(out)
+}
+
+function extractHeadingsToken(content: string): Heading[] {
+  return headingsFromTokens(indexMd.parse(content, {}))
 }
 
 function extractHeadingsRegex(content: string): Heading[] {
@@ -143,8 +201,37 @@ export interface IndexEntry {
   headings: Heading[]
   /** 全文正文原文（保留引用，不复制字符串——JS 字符串不可变） */
   body: string
+  /** 内链（仅 buildIndex 传 links:true 时存在；票 29 反向链接共用同一次 parse） */
+  links?: InlineLink[]
 }
 
+export interface BuildIndexOptions {
+  /** 同时抽取内链（反向链接开关打开）；false/缺省时链接零解析 */
+  links?: boolean
+}
+
+/**
+ * 建索引。标题与内链共用同一次 markdown-it parse：
+ * - mode='token' 且 links=true → 一次 parse 同时产出标题与链接；
+ * - mode='regex' 且 links=true → 标题走旧正则，链接仍用一次 parse 抽取；
+ * - links=false → 不解析内链（标题行为不变）。
+ */
+export function buildIndex(
+  files: Array<{ path: string; content: string }>,
+  mode: ExtractMode = 'token',
+  options: BuildIndexOptions = {}
+): IndexEntry[] {
+  const wantLinks = options.links === true
+  return files.map((f) => {
+    const tokens = mode === 'token' || wantLinks ? indexMd.parse(f.content, {}) : null
+    const headings =
+      mode === 'token' && tokens ? headingsFromTokens(tokens) : extractHeadingsRegex(f.content)
+    if (wantLinks && tokens) {
+      return { path: f.path, headings, body: f.content, links: linksFromTokens(tokens) }
+    }
+    return { path: f.path, headings, body: f.content }
+  })
+}
 export interface SearchHit {
   path: string
   /** 命中路径/文件名（含大小写不敏感） */
@@ -155,17 +242,6 @@ export interface SearchHit {
   bodyMatch: boolean
   /** 正文命中的上下文摘录（未命中为 null） */
   bodySnippet: string | null
-}
-
-export function buildIndex(
-  files: Array<{ path: string; content: string }>,
-  mode: ExtractMode = 'token'
-): IndexEntry[] {
-  return files.map((f) => ({
-    path: f.path,
-    headings: extractHeadings(f.content, mode),
-    body: f.content
-  }))
 }
 
 // 正文摘录截断长度（字符）

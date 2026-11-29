@@ -23,6 +23,7 @@ describe('settingsStore', () => {
     expect(s.autoDownloadAssets).toBe(true)
     expect(s.renderMath).toBe(false)
     expect(s.renderMermaid).toBe(false)
+    expect(s.backlinksEnabled).toBe(true) // 29：反向链接默认开
     expect(s.tocPinned).toBe(false)
     expect(s.theme).toBe('dark')
     expect(s.lastPromptedVersion).toBe('')
@@ -47,6 +48,7 @@ describe('settingsStore', () => {
       renderMath: true,
       renderMermaid: true,
       betterHeadingExtract: false,
+      backlinksEnabled: false,
       tocPinned: true,
       theme: 'light',
       lastPromptedVersion: 'v0.0.1+aaa'
@@ -62,6 +64,7 @@ describe('settingsStore', () => {
       renderMath: true,
       renderMermaid: true,
       betterHeadingExtract: false,
+      backlinksEnabled: false,
       tocPinned: true,
       theme: 'light',
       lastPromptedVersion: 'v0.0.1+aaa'
@@ -89,6 +92,7 @@ describe('settingsStore', () => {
       renderMath: false,
       renderMermaid: false,
       betterHeadingExtract: true,
+      backlinksEnabled: true,
       tocPinned: false,
       theme: 'dark',
       lastPromptedVersion: ''
