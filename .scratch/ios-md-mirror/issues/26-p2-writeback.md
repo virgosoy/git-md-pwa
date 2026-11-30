@@ -1,5 +1,6 @@
-Status: open
+Status: implemented
 Type: task
+Deployed: v0.5.0+4d76209
 
 # 26 · P2 回写：编辑现有笔记并提交回私有仓库
 

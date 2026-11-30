@@ -1,5 +1,6 @@
-Status: open
+Status: implemented
 Type: task
+Deployed: v0.5.0+4d76209
 
 # 28 · P2 新建目录：随首篇笔记创建多级目录并提交
 

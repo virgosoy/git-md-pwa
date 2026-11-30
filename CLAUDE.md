@@ -54,19 +54,11 @@ This repository is **public** (GitHub Pages hosting requires it). It must never 
 - **回写**（ADR-0005）：设置项默认关；入口门控 = 回写开关 + 令牌 + owner/repo；编辑现有 `.md`（≤1MB）或新建空 `.md`（目录可选既有镜像目录，也可用相对多级路径新建；目录随首篇文件在同一 commit 诞生，中间层可无直接文件，不做真空目录/删除/重命名/附件）；编辑保存 = 一个 commit（默认分支，`手机编辑：<path>`）；新建省略 `sha`、提交说明 `手机新建：<path>`（先空文件，首次保存产生第二个提交）；更新必须带镜像里的 blob SHA；409/422 先 GET 远端区分冲突/过大/重名；正文按原文件行尾还原（CRLF/LF，BOM 丢弃）；成功用响应 `content.sha` 回填本地镜像，不额外整树同步。写权限令牌只存设备；`scripts/wizard-token.sh` 默认只读。Contents PUT 官方 100MB 但实际处理上限未公开，故上限压到 1MB。
 - 线上 = GitHub Pages 子路径；发布靠 push `main` → `.github/workflows/pages.yml`。
 - 手机 PWA「打开还是旧版」排查：先 `git fetch https://github.com/<owner>/<repo> main` 比对远端（本地=远端 → 部署无误，问题在设备侧）；部署正常仍旧 → 多为 **iOS 对已装主屏 PWA 守旧 SW（不会自己好）**，验收=重装（删图标 → Safari 清除站点数据 → 重开 → 重加）。本版 workbox **无 `updateViaCache` 选项，勿加**——浏览器默认对 SW 主脚本做网络重校验。
-- 手动「检查更新」的提示含义（`src/updates/useUpdate.ts` + `manualNote.ts`）：横幅延迟 1–2s 出现 = 有 waiting SW，点刷新接管；「已是最新版本」= 线上版本串与本机相同，或 SW 确认无新版本且预缓存就是当前构建；「更新正在下载」= 新 SW 安装中；「新版本 {v} 已装好，请把 App 彻底关掉（上滑关闭）再重新打开」= 预缓存里已是另一份构建（只差页面重开）；「线上已有 {v}，但本机还没拿到更新包」= SW 无新版本、预缓存就是当前构建（部署/CDN 未同步或仅元数据变化）；「检查更新失败/超时」= `update()` 失败或超时，稍后再试；「更新检查尚未就绪」= 拿不到 registration；「线上已有 …（本机 …）。如果刚更新过…」= 读不到预缓存信息时的兜底。
+- **改「检查更新」文案或排查提示含义** → 结果分型、文案对照与判断依据见 [`docs/ops/update-prompts.md`](docs/ops/update-prompts.md)（`useUpdate.ts` + `manualNote.ts`；周期复查不写「上次检查」）。
 
-### 已知工具链坑：原生平台二进制包（根因 + 守卫）
+### 工具链：原生平台二进制包
 
-- **坑**：`rolldown`（Vite 8）、`rollup`、`lightningcss`、`typescript@7` 都用**可选平台二进制包**（`@rolldown/binding-linux-x64-gnu`、`@rollup/rollup-linux-x64-gnu`、`lightningcss-linux-x64-gnu`、`@typescript/typescript-linux-x64`…）。**Windows 上 `npm install` 重写 lock 只留本机平台条目** → ubuntu `npm ci` 严格按 lock 装 → 缺 linux 二进制 → 构建崩。实际触发三处：`tsc`（TS7）、`vite build`（rolldown）、CSS 压缩（lightningcss），全部经 WSL linux 复现确认是同一根因，**与 typescript 版本无关**。
-- **根因/已实测**：① lock 缺条目时**连 `npm install` 也不补装平台可选包**（npm/cli#4828），临时改 workflow 用 `npm install` 无效；② 正解是 **lock 必须跨平台**——把历史上全量跨平台的 lock（如 `6cbd49a`）里的同族平台条目并回当前 lock（版本一致即可）。
-- **当前修复（根治）**：提交的 lock 已是跨平台（rolldown/rollup/lightningcss/typescript 全平台条目）；**`typescript` 保持 `^7.0.2`**（问题从来不是 TS，勿再降 5.9）；workflow 回 **`npm ci`**，且 `scripts/verify-lock-platforms.mjs` 在 `npm ci` 前跑——**通用守卫按「包名含 OS 令牌」自动识别所有原生平台族，任一族只要只剩单平台（win32-only）就直接红**，不再手列名单。
-- **恢复操作**（若未来有人在 Windows 改依赖又把 lock 洗了）：`node scripts/verify-lock-platforms.mjs` 会在 CI 报出被洗的族；从 `git show <跨平台ref>:package-lock.json` 把同族条目并回即可（历史全量 ref：`6cbd49a`）。
-- **复现 ubuntu CI（WSL 原生 linux node）**：平台类构建错（native binding / lightningcss / …）不必等 push，本机本地复现。一次备好原生 node（linux 平台，勿用 WSL interop 的 win32 npm）：
-  `cd $HOME && VER=v22.22.1 && curl -fsSL -o node.tar.xz https://nodejs.org/dist/$VER/node-$VER-linux-x64.tar.xz && tar -xJf node.tar.xz && mv node-$VER-linux-x64 node-linux`
-  逐次复现/复验（D:\… 在 WSL 是 /mnt/d/…）：
-  `export PATH=$HOME/node-linux/bin:$PATH; cd $HOME && rm -rf ci-repro && git clone <仓库Windows路径> ci-repro && cd ci-repro && npm ci && npm run build`
-  判据：`npm run build` 失败=该提交复现；绿=已修。注意 **WSL 的 /tmp 会话间会被清**，toolchain/临时文件放 $HOME 才持久。
+**CI 构建失败（native binding / lightningcss / tsc）或 Windows 改依赖后 lock 变单平台** → 根因、守卫与 WSL 复现配方见 [`docs/ops/native-binaries.md`](docs/ops/native-binaries.md)。快速判据：`node scripts/verify-lock-platforms.mjs`（在 `npm ci` 前跑）。
 
 Research / triage / spec skills read the setup below:
 

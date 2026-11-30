@@ -10,6 +10,21 @@ Issues and specs for this repo live as markdown files in `.scratch/`.
 - Triage state is recorded as a `Status:` line near the top of each issue file
 - Comments and conversation history append to the bottom of the file under a `## Comments` heading
 
+## Implementation ticket status
+
+Implementation tickets (`Type: task`) use the same `Status:` line, with three values:
+
+- `open` — not implemented
+- `implemented` — code is committed; it may be undeployed or awaiting device verification
+- `resolved` — deployed and verified, or verification is not required
+
+Two optional header lines record the ship state:
+
+- `Deployed: v<semver>+<sha>` — the GitHub Pages version that contains this ticket (omit while undeployed)
+- `Verified: YYYY-MM-DD` — the date real-device acceptance passed
+
+Wayfinder child tickets use their own `claimed`/`resolved` values (see Wayfinding operations).
+
 ## When a skill says "publish to the issue tracker"
 
 Create a new file under `.scratch/<feature-slug>/` (creating the directory if needed).
