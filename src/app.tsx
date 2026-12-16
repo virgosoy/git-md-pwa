@@ -10,6 +10,8 @@ import { NewNotePanel } from './write/NewNotePanel'
 import type { NewNoteInput } from './write/NewNotePanel'
 import { classifyWriteError } from './write/errors'
 import { createNote, submitNote } from './write/submit'
+import { githubTarget, writeTarget } from './write/access'
+import type { WriteTarget } from './write/access'
 import { deriveDirectories, resolveNoteTarget } from './write/newNote'
 import { applyEol, detectEol, stripBom, toLf } from './lib/eol'
 import type { Eol } from './lib/eol'
@@ -35,8 +37,6 @@ import { renderNote } from './reader/render'
 import { loadReading, listRecent, recordOpen, saveScroll } from './reader/reading'
 import type { ReadingRecord } from './reader/reading'
 import { ReaderView } from './reader/ReaderView'
-import { createGithubClient } from './github/client'
-import type { GithubClient, Repository } from './github/client'
 import { loadMirrorMeta } from './mirror/store'
 import { runSync } from './sync/sync'
 import type { SyncFailKind } from './sync/sync'
@@ -73,11 +73,6 @@ interface ConflictState {
   remoteContent?: string
   busy: boolean
   error: string | null
-}
-
-interface WriteTarget {
-  client: GithubClient
-  repo: Repository
 }
 
 /** 滚动位置写入的 trailing debounce，避免每个滚动 tick 都写 IDB */
@@ -254,10 +249,12 @@ export function App() {
   const { token: assetToken, owner: assetOwner, repo: assetRepo } = settings ?? {}
   const assetLoader = useMemo<AssetLoader | null>(() => {
     // 未配置（owner/repo 空）→ 无加载器；token 可为空串（公开库匿名只读）
-    if (!assetOwner || !assetRepo) return null
-    const client = createGithubClient(assetToken ?? '')
-    const repo = { owner: assetOwner, repo: assetRepo }
-    return { load: (p) => ensureAsset(client, repo, p), cached: (p) => cachedAsset(p) }
+    const target = githubTarget({ token: assetToken, owner: assetOwner, repo: assetRepo })
+    if (!target) return null
+    return {
+      load: (p) => ensureAsset(target.client, target.repo, p),
+      cached: (p) => cachedAsset(p)
+    }
   }, [assetToken, assetOwner, assetRepo])
 
   /** 24 · 下载中按防抖触发回填：多个资源同时落地时只重建一次 shadow。 */
@@ -356,10 +353,9 @@ export function App() {
     // 开关守门：非强制且 autoSync 关闭则完全不请求网络
     if (!force && !s.autoSync) return
     setSyncStatus('syncing')
-    const outcome = await runSync(createGithubClient(s.token), {
-      owner: s.owner,
-      repo: s.repo
-    })
+    const target = githubTarget(s)
+    if (!target) return
+    const outcome = await runSync(target.client, target.repo)
     if (outcome.status === 'synced') {
       setSyncFail(null)
       setLastSyncedAt(Date.now())
@@ -468,11 +464,7 @@ export function App() {
   }
 
   function currentWriteTarget(): WriteTarget | null {
-    if (!settings || !settings.token || !settings.owner || !settings.repo) return null
-    return {
-      client: createGithubClient(settings.token),
-      repo: { owner: settings.owner, repo: settings.repo }
-    }
+    return writeTarget(settings)
   }
 
   // ── 27 · 新建笔记 ─────────────────────────────────────────────────────
@@ -866,13 +858,9 @@ export function App() {
   const configured = settings != null && isConfigured(settings)
   const downloadingThisNote =
     downloadingAssets != null && current != null && downloadingAssets.path === current.path
-  // 回写开关 + 令牌 + owner/repo 齐全才露出编辑能力；与 currentWriteTarget() 同源，
+  // 回写开关 + 令牌 + owner/repo 齐全才露出编辑能力；与写命令门控同源（writeTarget），
   // 缺仓库信息时不显示「＋」/✏️（否则点开才在弹层里报错）。>1MB 的笔记点 ✏️ 时提示只读
-  const writeUi =
-    !!settings?.writeBackEnabled &&
-    (settings?.token.length ?? 0) > 0 &&
-    !!settings?.owner &&
-    !!settings?.repo
+  const writeUi = writeTarget(settings) != null
   const canEditCurrent = writeUi && current != null
   const showDraftBanner = writeUi && current != null && currentDraft?.path === current.path
   const editorIsDirty = editor != null && editorDirty(editor)
