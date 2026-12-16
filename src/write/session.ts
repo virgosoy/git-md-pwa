@@ -100,6 +100,25 @@ export type SaveOutcome =
 
 export type OverwriteOutcome = SaveOutcome
 
+export interface AcceptedOutcome {
+  kind: 'accepted'
+  path: string
+  sha: string
+  content: string
+}
+
+export type AcceptOutcome =
+  | AcceptedOutcome
+  | { kind: 'busy' }
+  | { kind: 'unchanged' }
+  | { kind: 'draft-failed' }
+
+export type DiscardOutcome =
+  | { kind: 'discarded' }
+  | { kind: 'busy' }
+  | { kind: 'unchanged' }
+  | { kind: 'draft-failed' }
+
 export interface WriteSessionDeps {
   /** 当前写目标（access.writeTarget 的产物）；为 null 时写命令被拒 */
   target: () => WriteTarget | null
@@ -117,6 +136,10 @@ export interface WriteSession {
   setContent(text: string): void
   flush(): Promise<FlushOutcome>
   save(): Promise<SaveOutcome>
+  overwrite(): Promise<OverwriteOutcome>
+  acceptRemote(): Promise<AcceptOutcome>
+  discard(): Promise<DiscardOutcome>
+  cancelConflict(): void
   close(): Promise<CloseOutcome>
 }
 
@@ -329,6 +352,7 @@ export function createWriteSession(deps: WriteSessionDeps): WriteSession {
       if (remote.sha === s.baseSha) {
         // PUT 报 409/422 但远端 sha 没变：多半是校验错误而非冲突
         s.conflict = null
+        notify()
         return { kind: 'api', detail: errorMessage(putError) }
       }
       s.conflict = {
@@ -347,6 +371,7 @@ export function createWriteSession(deps: WriteSessionDeps): WriteSession {
         return { kind: 'conflict', conflict: { ...s.conflict } }
       }
       s.conflict = null
+      notify()
       return toFailure(err, 'remote-read')
     }
   }
@@ -385,6 +410,104 @@ export function createWriteSession(deps: WriteSessionDeps): WriteSession {
     }
   }
 
+  async function overwrite(): Promise<OverwriteOutcome> {
+    const s = state
+    if (!s) return { kind: 'unchanged' }
+    const c = s.conflict
+    if (!c) return { kind: 'unchanged' }
+    if (s.saving || c.busy) return { kind: 'busy' }
+    const target = deps.target()
+    if (!target) {
+      s.conflict = {
+        ...c,
+        busy: false,
+        error: { kind: 'forbidden', detail: NOT_CONFIGURED }
+      }
+      notify()
+      return { kind: 'conflict', conflict: { ...s.conflict } }
+    }
+    clearDraftTimer()
+    s.conflict = { ...c, busy: true, error: null }
+    notify()
+    try {
+      const content = applyEol(s.content, s.eol)
+      const result = await putWithTimeout(target, s.path, {
+        content,
+        sha: c.kind === 'changed' ? c.remoteSha : undefined,
+        message: buildCommitMessage(s.path)
+      })
+      return await afterSaved(s, result.sha, content)
+    } catch (err) {
+      const kind = classifyKind(err)
+      if (kind === 'conflict') {
+        return await checkConflict(s, target, err)
+      }
+      const failure = toFailure(err)
+      const current = s.conflict ?? c
+      s.conflict = { ...current, busy: false, error: failure }
+      notify()
+      return { kind: 'conflict', conflict: { ...s.conflict } }
+    }
+  }
+
+  async function acceptRemote(): Promise<AcceptOutcome> {
+    const s = state
+    if (!s) return { kind: 'unchanged' }
+    const c = s.conflict
+    if (!c) return { kind: 'unchanged' }
+    if (s.saving || c.busy) return { kind: 'busy' }
+    if (c.kind !== 'changed' || !c.remoteSha || c.remoteContent == null) {
+      return { kind: 'unchanged' }
+    }
+    s.conflict = { ...c, busy: true, error: null }
+    notify()
+    const path = s.path
+    const remoteSha = c.remoteSha
+    const remoteContent = c.remoteContent
+    try {
+      await deleteDraft(path)
+    } catch {
+      s.conflict = { ...c, busy: false, error: { kind: 'draft-failed' } }
+      notify()
+      return { kind: 'draft-failed' }
+    }
+    await storeLocalVersion(path, remoteContent, remoteSha)
+    clearDraftTimer()
+    state = null
+    notify()
+    return { kind: 'accepted', path, sha: remoteSha, content: remoteContent }
+  }
+
+  async function discard(): Promise<DiscardOutcome> {
+    const s = state
+    if (!s) return { kind: 'unchanged' }
+    if (s.saving || s.conflict?.busy) return { kind: 'busy' }
+    clearDraftTimer()
+    if (s.conflict) {
+      s.conflict = { ...s.conflict, busy: true, error: null }
+      notify()
+    }
+    try {
+      await deleteDraft(s.path)
+    } catch {
+      if (s.conflict) {
+        s.conflict = { ...s.conflict, busy: false, error: { kind: 'draft-failed' } }
+        notify()
+      }
+      return { kind: 'draft-failed' }
+    }
+    state = null
+    notify()
+    return { kind: 'discarded' }
+  }
+
+  function cancelConflict(): void {
+    const s = state
+    if (!s || !s.conflict || s.conflict.busy) return
+    s.conflict = null
+    notify()
+  }
+
   return {
     snapshot,
     creating: () => false,
@@ -396,6 +519,10 @@ export function createWriteSession(deps: WriteSessionDeps): WriteSession {
     setContent,
     flush,
     save,
+    overwrite,
+    acceptRemote,
+    discard,
+    cancelConflict,
     close
   }
 }

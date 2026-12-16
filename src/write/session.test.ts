@@ -9,7 +9,7 @@ import {
   buildCommitMessage,
   createWriteSession
 } from './session'
-import { DRAFT_SAVE_DELAY_MS, loadDraft, saveDraft } from './draft'
+import { DRAFT_SAVE_DELAY_MS, deleteDraft, loadDraft, saveDraft } from './draft'
 import { wipeDb } from '../test/wipeDb'
 
 // 只包一层可失败/可断言的 spy：默认仍走真实 IDB 适配器（fake-indexeddb）。
@@ -493,5 +493,340 @@ describe('回写会话 · 保存', () => {
     expect(putFile).not.toHaveBeenCalled()
     expect(await loadDraft('a.md')).toBeUndefined()
     expect(session.snapshot()).toMatchObject({ saving: false, dirty: true })
+  })
+})
+
+describe('回写会话 · 冲突命令', () => {
+  beforeEach(async () => {
+    await wipeDb()
+    vi.mocked(saveDraft).mockClear()
+    vi.mocked(deleteDraft).mockClear()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  async function openDirty(client: GithubClient) {
+    const { session } = makeSession(() => targetOf(client))
+    await session.open({ path: 'a.md', content: '# 甲\n', sha: 'sha-a.md' })
+    session.setContent('# 我的\n')
+    return session
+  }
+
+  async function toChangedConflict(client: GithubClient) {
+    const session = await openDirty(client)
+    const outcome = await session.save()
+    expect(outcome.kind).toBe('conflict')
+    return session
+  }
+
+  function changedClient(putFile: GithubClient['putFile'], remoteSha = 'b9') {
+    const getFileContent = vi.fn(async () => ({ sha: remoteSha, content: '# 远端\n' }))
+    return fakeClient({ putFile, getFileContent })
+  }
+
+  it('overwrite（changed）：第二次 PUT 用远端 sha，成功后回填镜像并清冲突', async () => {
+    let puts = 0
+    const putFile = vi.fn(async () => {
+      puts++
+      if (puts === 1) throw new GithubError('GitHub 409：sha does not match', 409)
+      return { sha: 'b2' }
+    })
+    const session = await toChangedConflict(changedClient(putFile))
+
+    const outcome = await session.overwrite()
+
+    expect(outcome).toEqual({
+      kind: 'saved',
+      path: 'a.md',
+      sha: 'b2',
+      content: '# 我的\n'
+    })
+    expect(putFile).toHaveBeenNthCalledWith(2, repo, 'a.md', {
+      content: '# 我的\n',
+      sha: 'b9',
+      message: '手机编辑：a.md'
+    })
+    expect(await getFile('a.md')).toMatchObject({ sha: 'b2', content: '# 我的\n' })
+    expect(await loadDraft('a.md')).toBeUndefined()
+    expect(session.snapshot()).toMatchObject({
+      baseSha: 'b2',
+      dirty: false,
+      saving: false,
+      conflict: null
+    })
+  })
+
+  it('overwrite（deleted）：不带 sha 重建远端文件', async () => {
+    let puts = 0
+    const putFile = vi.fn(async () => {
+      puts++
+      if (puts === 1) throw new GithubError('GitHub 422：validation', 422)
+      return { sha: 'c2' }
+    })
+    const getFileContent = vi.fn(async () => {
+      throw new GithubError('GitHub 404：Not Found', 404)
+    })
+    const session = await openDirty(fakeClient({ putFile, getFileContent }))
+    expect(await session.save()).toMatchObject({
+      kind: 'conflict',
+      conflict: { kind: 'deleted' }
+    })
+
+    const outcome = await session.overwrite()
+
+    expect(outcome).toEqual({
+      kind: 'saved',
+      path: 'a.md',
+      sha: 'c2',
+      content: '# 我的\n'
+    })
+    expect(putFile).toHaveBeenNthCalledWith(2, repo, 'a.md', {
+      content: '# 我的\n',
+      message: '手机编辑：a.md'
+    })
+    expect(await getFile('a.md')).toMatchObject({ sha: 'c2', content: '# 我的\n' })
+  })
+
+  it('overwrite 进行中重入返回 busy', async () => {
+    let puts = 0
+    let release!: (v: { sha: string }) => void
+    const gate = new Promise<{ sha: string }>((r) => {
+      release = r
+    })
+    const putFile = vi.fn(async () => {
+      puts++
+      if (puts === 1) throw new GithubError('GitHub 409：sha does not match', 409)
+      return gate
+    })
+    const session = await toChangedConflict(changedClient(putFile))
+
+    const first = session.overwrite()
+    expect(session.snapshot()?.conflict?.busy).toBe(true)
+    expect(await session.overwrite()).toEqual({ kind: 'busy' })
+    expect(puts).toBe(2)
+
+    release({ sha: 'b2' })
+    expect(await first).toMatchObject({ kind: 'saved', sha: 'b2' })
+  })
+
+  it('overwrite 非冲突失败：冲突面板保留并写入错误，不关闭会话', async () => {
+    let puts = 0
+    const putFile = vi.fn(async () => {
+      puts++
+      if (puts === 1) throw new GithubError('GitHub 409：sha does not match', 409)
+      throw new GithubError('GitHub 403：Forbidden', 403, 'Forbidden')
+    })
+    const session = await toChangedConflict(changedClient(putFile))
+
+    const outcome = await session.overwrite()
+
+    expect(outcome).toEqual({
+      kind: 'conflict',
+      conflict: {
+        kind: 'changed',
+        remoteSha: 'b9',
+        remoteContent: '# 远端\n',
+        busy: false,
+        error: { kind: 'forbidden', detail: 'GitHub 403：Forbidden' }
+      }
+    })
+    expect(session.snapshot()?.conflict).toMatchObject({
+      busy: false,
+      error: { kind: 'forbidden' }
+    })
+  })
+
+  it('overwrite 再次 409：以新的远端版本刷新冲突快照', async () => {
+    const getFileContent = vi
+      .fn()
+      .mockResolvedValueOnce({ sha: 'b9', content: '# 远端\n' })
+      .mockResolvedValueOnce({ sha: 'b10', content: '# 远端 2\n' })
+    const putFile = vi.fn(async () => {
+      throw new GithubError('GitHub 409：sha does not match', 409)
+    })
+    const session = await toChangedConflict(fakeClient({ putFile, getFileContent }))
+
+    const outcome = await session.overwrite()
+
+    expect(outcome).toMatchObject({
+      kind: 'conflict',
+      conflict: {
+        kind: 'changed',
+        remoteSha: 'b10',
+        remoteContent: '# 远端 2\n',
+        busy: false,
+        error: null
+      }
+    })
+  })
+
+  it('overwrite 409 但远端 sha 未变：关闭面板并按 api 返回详情（不卡 busy）', async () => {
+    const getFileContent = vi
+      .fn()
+      .mockResolvedValueOnce({ sha: 'b9', content: '# 远端\n' })
+      .mockResolvedValueOnce({ sha: 'sha-a.md', content: '# 甲\n' })
+    const putFile = vi.fn(async () => {
+      throw new GithubError('GitHub 409：sha does not match', 409)
+    })
+    const session = await toChangedConflict(fakeClient({ putFile, getFileContent }))
+
+    const outcome = await session.overwrite()
+
+    expect(outcome).toEqual({ kind: 'api', detail: 'GitHub 409：sha does not match' })
+    expect(session.snapshot()?.conflict).toBeNull()
+  })
+
+  it('overwrite 409 后复核读取远端失败：关闭面板并返回 remote-read 失败', async () => {
+    const getFileContent = vi
+      .fn()
+      .mockResolvedValueOnce({ sha: 'b9', content: '# 远端\n' })
+      .mockRejectedValueOnce(new GithubError('offline', 'network'))
+    const putFile = vi.fn(async () => {
+      throw new GithubError('GitHub 409：sha does not match', 409)
+    })
+    const session = await toChangedConflict(fakeClient({ putFile, getFileContent }))
+
+    expect(await session.overwrite()).toEqual({
+      kind: 'network',
+      detail: 'offline',
+      stage: 'remote-read'
+    })
+    expect(session.snapshot()?.conflict).toBeNull()
+  })
+
+  it('冲突期间写权限被关闭：overwrite 被拒并在面板内显示失败', async () => {
+    let enabled = true
+    let puts = 0
+    const putFile = vi.fn(async () => {
+      puts++
+      throw new GithubError('GitHub 409：sha does not match', 409)
+    })
+    const client = changedClient(putFile)
+    const { session } = makeSession(() => (enabled ? targetOf(client) : null))
+    await session.open({ path: 'a.md', content: '# 甲\n', sha: 'sha-a.md' })
+    session.setContent('# 我的\n')
+    expect((await session.save()).kind).toBe('conflict')
+
+    enabled = false
+    const outcome = await session.overwrite()
+
+    expect(outcome).toMatchObject({
+      kind: 'conflict',
+      conflict: { busy: false, error: { kind: 'forbidden', detail: 'not-configured' } }
+    })
+    expect(puts).toBe(1)
+  })
+
+  it('acceptRemote：写回远端版本到镜像、删草稿并结束会话', async () => {
+    const putFile = vi.fn(async () => {
+      throw new GithubError('GitHub 409：sha does not match', 409)
+    })
+    const session = await toChangedConflict(changedClient(putFile))
+
+    const outcome = await session.acceptRemote()
+
+    expect(outcome).toEqual({
+      kind: 'accepted',
+      path: 'a.md',
+      sha: 'b9',
+      content: '# 远端\n'
+    })
+    expect(session.snapshot()).toBeNull()
+    expect(await getFile('a.md')).toEqual({
+      path: 'a.md',
+      sha: 'b9',
+      content: '# 远端\n',
+      size: new TextEncoder().encode('# 远端\n').byteLength,
+      status: 'ok'
+    })
+    expect(await loadDraft('a.md')).toBeUndefined()
+  })
+
+  it('acceptRemote 删除草稿失败：返回 draft-failed，冲突面板保留并可重试', async () => {
+    const putFile = vi.fn(async () => {
+      throw new GithubError('GitHub 409：sha does not match', 409)
+    })
+    const session = await toChangedConflict(changedClient(putFile))
+    vi.mocked(deleteDraft).mockRejectedValueOnce(new Error('idb'))
+
+    expect(await session.acceptRemote()).toEqual({ kind: 'draft-failed' })
+    expect(session.snapshot()?.conflict).toEqual({
+      kind: 'changed',
+      remoteSha: 'b9',
+      remoteContent: '# 远端\n',
+      busy: false,
+      error: { kind: 'draft-failed' }
+    })
+  })
+
+  it('discard（编辑器丢弃）：删除草稿并结束会话', async () => {
+    const session = await openDirty(fakeClient())
+    await session.flush()
+    expect(await loadDraft('a.md')).toBeDefined()
+
+    expect(await session.discard()).toEqual({ kind: 'discarded' })
+    expect(session.snapshot()).toBeNull()
+    expect(await loadDraft('a.md')).toBeUndefined()
+  })
+
+  it('discard 删除草稿失败：返回 draft-failed，会话保持打开', async () => {
+    const session = await openDirty(fakeClient())
+    await session.flush()
+    vi.mocked(deleteDraft).mockRejectedValueOnce(new Error('idb'))
+
+    expect(await session.discard()).toEqual({ kind: 'draft-failed' })
+    expect(session.snapshot()).not.toBeNull()
+    expect(await loadDraft('a.md')).toBeDefined()
+  })
+
+  it('discard（冲突 deleted）：删除草稿并结束会话', async () => {
+    const putFile = vi.fn(async () => {
+      throw new GithubError('GitHub 422：validation', 422)
+    })
+    const getFileContent = vi.fn(async () => {
+      throw new GithubError('GitHub 404：Not Found', 404)
+    })
+    const session = await openDirty(fakeClient({ putFile, getFileContent }))
+    expect((await session.save()).kind).toBe('conflict')
+
+    expect(await session.discard()).toEqual({ kind: 'discarded' })
+    expect(session.snapshot()).toBeNull()
+    expect(await loadDraft('a.md')).toBeUndefined()
+  })
+
+  it('discard（冲突 deleted）删除草稿失败：panel 写入 draft-failed 错误', async () => {
+    const putFile = vi.fn(async () => {
+      throw new GithubError('GitHub 422：validation', 422)
+    })
+    const getFileContent = vi.fn(async () => {
+      throw new GithubError('GitHub 404：Not Found', 404)
+    })
+    const session = await openDirty(fakeClient({ putFile, getFileContent }))
+    expect((await session.save()).kind).toBe('conflict')
+    vi.mocked(deleteDraft).mockRejectedValueOnce(new Error('idb'))
+
+    expect(await session.discard()).toEqual({ kind: 'draft-failed' })
+    expect(session.snapshot()?.conflict).toEqual({
+      kind: 'deleted',
+      busy: false,
+      error: { kind: 'draft-failed' }
+    })
+  })
+
+  it('cancelConflict：只关闭冲突面板，编辑内容与会话保留', async () => {
+    const putFile = vi.fn(async () => {
+      throw new GithubError('GitHub 409：sha does not match', 409)
+    })
+    const session = await toChangedConflict(changedClient(putFile))
+
+    session.cancelConflict()
+
+    expect(session.snapshot()).toMatchObject({
+      content: '# 我的\n',
+      dirty: true,
+      conflict: null
+    })
   })
 })

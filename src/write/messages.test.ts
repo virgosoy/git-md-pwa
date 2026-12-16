@@ -1,5 +1,13 @@
 import { describe, it, expect } from 'vitest'
-import { closeText, failureText, openText, saveText } from './messages'
+import {
+  acceptText,
+  closeText,
+  conflictErrorText,
+  discardText,
+  failureText,
+  openText,
+  saveText
+} from './messages'
 
 describe('回写文案映射', () => {
   it('失败文案：网络 / 401 / 403 / 404 / 过大 / 冲突 / API', () => {
@@ -47,6 +55,31 @@ describe('回写文案映射', () => {
     )
     expect(saveText({ kind: 'api', detail: 'GitHub 409：sha does not match' })).toBe(
       'GitHub 409：sha does not match'
+    )
+  })
+
+  it('冲突命令文案：接受远端 / 丢弃 / 冲突面板错误', () => {
+    expect(
+      acceptText({ kind: 'accepted', path: 'a.md', sha: 'b9', content: '# 远端\n' })
+    ).toBe('已加载远端版本')
+    expect(acceptText({ kind: 'draft-failed' })).toBeNull()
+    expect(acceptText({ kind: 'busy' })).toBeNull()
+
+    expect(discardText({ kind: 'discarded' })).toBe('草稿已丢弃')
+    expect(discardText({ kind: 'discarded' }, true)).toBe(
+      '已放弃草稿；该文件在远端已不存在，下次同步会移除'
+    )
+    expect(discardText({ kind: 'draft-failed' })).toBe('丢弃草稿失败，请重试')
+
+    expect(conflictErrorText({ kind: 'draft-failed' }, 'changed')).toBe(
+      '加载远端版本失败，请重试'
+    )
+    expect(conflictErrorText({ kind: 'draft-failed' }, 'deleted')).toBe(
+      '丢弃草稿失败，请重试'
+    )
+    expect(conflictErrorText({ kind: 'network' }, 'changed')).toBe('网络错误或请求超时')
+    expect(conflictErrorText({ kind: 'forbidden', detail: 'nope' }, 'changed')).toBe(
+      '当前令牌没有写权限，请到设置换成 Contents: Read and write 的令牌'
     )
   })
 })

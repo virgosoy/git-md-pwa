@@ -2,7 +2,11 @@
 
 import { NOT_CONFIGURED } from './session'
 import type {
+  AcceptOutcome,
   CloseOutcome,
+  ConflictError,
+  ConflictSnapshot,
+  DiscardOutcome,
   OpenOutcome,
   SaveOutcome,
   WriteFailure
@@ -49,4 +53,28 @@ export function saveText(outcome: SaveOutcome): string | null {
       if (outcome.kind === 'network') return '已存草稿，联网后再保存'
       return failureText(outcome)
   }
+}
+
+export function acceptText(outcome: AcceptOutcome): string | null {
+  return outcome.kind === 'accepted' ? '已加载远端版本' : null
+}
+
+export function discardText(outcome: DiscardOutcome, inConflict = false): string | null {
+  if (outcome.kind === 'discarded') {
+    return inConflict
+      ? '已放弃草稿；该文件在远端已不存在，下次同步会移除'
+      : '草稿已丢弃'
+  }
+  if (outcome.kind === 'draft-failed') return '丢弃草稿失败，请重试'
+  return null
+}
+
+export function conflictErrorText(
+  error: ConflictError,
+  kind: ConflictSnapshot['kind']
+): string {
+  if (error.kind === 'draft-failed') {
+    return kind === 'changed' ? '加载远端版本失败，请重试' : '丢弃草稿失败，请重试'
+  }
+  return failureText(error)
 }
