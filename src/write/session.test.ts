@@ -1,5 +1,14 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { createWriteSession } from './session'
+import { GithubError } from '../github/client'
+import type { GithubClient } from '../github/client'
+import { getFile } from '../mirror/store'
+import { writeTarget } from './access'
+import type { WriteTarget } from './access'
+import {
+  SAVE_TIMEOUT_MS,
+  buildCommitMessage,
+  createWriteSession
+} from './session'
 import { DRAFT_SAVE_DELAY_MS, loadDraft, saveDraft } from './draft'
 import { wipeDb } from '../test/wipeDb'
 
@@ -13,10 +22,10 @@ vi.mock('./draft', async (importOriginal) => {
   }
 })
 
-function makeSession() {
+function makeSession(target: () => WriteTarget | null = () => null) {
   const events = { saved: 0, error: 0 }
   const session = createWriteSession({
-    target: () => null,
+    target,
     onDraftSaved: () => {
       events.saved++
     },
@@ -25,6 +34,31 @@ function makeSession() {
     }
   })
   return { session, events }
+}
+
+const repo = { owner: 'me', repo: 'fixtures' }
+
+function fakeClient(overrides: Partial<GithubClient> = {}): GithubClient {
+  return {
+    getTree: vi.fn(),
+    getRawFile: vi.fn(),
+    getRawBytes: vi.fn(),
+    getFileContent: vi.fn(),
+    putFile: vi.fn(),
+    ...overrides
+  } as unknown as GithubClient
+}
+
+function targetOf(client: GithubClient): WriteTarget {
+  return { client, repo }
+}
+
+async function waitForPut(putFile: ReturnType<typeof vi.fn>): Promise<void> {
+  for (let i = 0; i < 200; i++) {
+    if (putFile.mock.calls.length > 0) return
+    await settle()
+  }
+  throw new Error('putFile 未被调用')
 }
 
 /** 让 fake-indexeddb 的 setImmediate 阶段跑完（假定时器只接管 setTimeout/clearTimeout）。 */
@@ -211,5 +245,253 @@ describe('回写会话 · 打开 / 草稿 / 关闭', () => {
 
     expect(events.error).toBe(1)
     expect(events.saved).toBe(0)
+  })
+})
+
+describe('回写会话 · 保存', () => {
+  beforeEach(async () => {
+    await wipeDb()
+    vi.mocked(saveDraft).mockClear()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  async function opened(
+    client: GithubClient,
+    opts: { content?: string; sha?: string } = {}
+  ) {
+    const { session } = makeSession(() => targetOf(client))
+    await session.open({
+      path: 'a.md',
+      content: opts.content ?? '# 甲\n',
+      sha: opts.sha ?? 'sha-a.md'
+    })
+    return session
+  }
+
+  it('提交说明固定为「手机编辑：<path>」', () => {
+    expect(buildCommitMessage('docs/a.md')).toBe('手机编辑：docs/a.md')
+  })
+
+  it('保存成功：PUT 带 sha/正文/提交说明，回填镜像、删草稿、更新基准', async () => {
+    const putFile = vi.fn(async () => ({ sha: 'b2' }))
+    const session = await opened(fakeClient({ putFile }), {
+      content: '# 甲\r\n',
+      sha: 'sha-a.md'
+    })
+    session.setContent('# 乙\n')
+
+    const outcome = await session.save()
+
+    expect(outcome).toEqual({
+      kind: 'saved',
+      path: 'a.md',
+      sha: 'b2',
+      content: '# 乙\r\n'
+    })
+    expect(putFile).toHaveBeenCalledWith(repo, 'a.md', {
+      content: '# 乙\r\n',
+      sha: 'sha-a.md',
+      message: '手机编辑：a.md'
+    })
+    expect(session.snapshot()).toMatchObject({
+      content: '# 乙\n',
+      baseSha: 'b2',
+      dirty: false,
+      saving: false,
+      conflict: null
+    })
+    expect(await getFile('a.md')).toEqual({
+      path: 'a.md',
+      sha: 'b2',
+      content: '# 乙\r\n',
+      size: new TextEncoder().encode('# 乙\r\n').byteLength,
+      status: 'ok'
+    })
+    expect(await loadDraft('a.md')).toBeUndefined()
+  })
+
+  it('未改动：返回 unchanged，不发请求', async () => {
+    const putFile = vi.fn()
+    const session = await opened(fakeClient({ putFile }))
+
+    expect(await session.save()).toEqual({ kind: 'unchanged' })
+    expect(putFile).not.toHaveBeenCalled()
+  })
+
+  it('保存进行中再次 save 返回 busy，不重复发请求', async () => {
+    let release!: (v: { sha: string }) => void
+    const gate = new Promise<{ sha: string }>((r) => {
+      release = r
+    })
+    const putFile = vi.fn(() => gate)
+    const session = await opened(fakeClient({ putFile }))
+    session.setContent('# 改\n')
+
+    const first = session.save()
+    await waitForPut(putFile)
+    expect(session.snapshot()?.saving).toBe(true)
+    expect(await session.save()).toEqual({ kind: 'busy' })
+    expect(putFile).toHaveBeenCalledTimes(1)
+
+    release({ sha: 'b2' })
+    expect(await first).toMatchObject({ kind: 'saved', sha: 'b2' })
+  })
+
+  it('网络失败：返回 network，草稿保留、saving 复位', async () => {
+    const putFile = vi.fn(async () => {
+      throw new GithubError('网络错误：Failed to fetch', 'network')
+    })
+    const session = await opened(fakeClient({ putFile }))
+    session.setContent('# 改\n')
+
+    expect(await session.save()).toEqual({
+      kind: 'network',
+      detail: '网络错误：Failed to fetch'
+    })
+    expect(await loadDraft('a.md')).toMatchObject({ content: '# 改\n' })
+    expect(session.snapshot()).toMatchObject({ saving: false, dirty: true })
+  })
+
+  it('保存超时按网络错误返回，草稿保留', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const putFile = vi.fn(() => new Promise<never>(() => {}))
+    const session = await opened(fakeClient({ putFile }))
+    session.setContent('# 改\n')
+
+    const pending = session.save()
+    await waitForPut(putFile)
+    await vi.advanceTimersByTimeAsync(SAVE_TIMEOUT_MS)
+
+    expect(await pending).toEqual({ kind: 'network', detail: '请求超时' })
+    expect(await loadDraft('a.md')).toMatchObject({ content: '# 改\n' })
+    expect(session.snapshot()?.saving).toBe(false)
+  })
+
+  it.each([
+    ['auth', new GithubError('GitHub 401：Bad credentials', 401, 'Bad credentials'), 'Bad credentials'],
+    ['forbidden', new GithubError('GitHub 403：Forbidden', 403, 'Forbidden'), 'GitHub 403：Forbidden'],
+    ['too-large', new GithubError('GitHub 413：payload too large', 413, 'payload too large'), 'GitHub 413：payload too large'],
+    ['api', new GithubError('server', 500), 'server']
+  ] as const)('%s：返回对应失败 kind 与 detail，草稿保留', async (kind, err, detail) => {
+    const putFile = vi.fn(async () => {
+      throw err
+    })
+    const session = await opened(fakeClient({ putFile }))
+    session.setContent('# 改\n')
+
+    expect(await session.save()).toEqual({ kind, detail })
+    expect(await loadDraft('a.md')).toMatchObject({ content: '# 改\n' })
+    expect(session.snapshot()?.saving).toBe(false)
+  })
+
+  it('409 且远端已变：conflict(changed) 快照（含 remoteSha / remoteContent），草稿保留', async () => {
+    const putFile = vi.fn(async () => {
+      throw new GithubError('GitHub 409：sha does not match', 409, 'sha does not match')
+    })
+    const getFileContent = vi.fn(async () => ({ sha: 'b9', content: '# 远端\n' }))
+    const session = await opened(fakeClient({ putFile, getFileContent }))
+    session.setContent('# 我的\n')
+
+    const outcome = await session.save()
+
+    expect(outcome).toEqual({
+      kind: 'conflict',
+      conflict: {
+        kind: 'changed',
+        remoteSha: 'b9',
+        remoteContent: '# 远端\n',
+        busy: false,
+        error: null
+      }
+    })
+    expect(getFileContent).toHaveBeenCalledWith(repo, 'a.md')
+    expect(session.snapshot()).toMatchObject({
+      saving: false,
+      conflict: {
+        kind: 'changed',
+        remoteSha: 'b9',
+        remoteContent: '# 远端\n',
+        busy: false,
+        error: null
+      }
+    })
+    expect(await loadDraft('a.md')).toMatchObject({ content: '# 我的\n' })
+  })
+
+  it('422 且远端已删除：conflict(deleted)', async () => {
+    const putFile = vi.fn(async () => {
+      throw new GithubError('GitHub 422：validation', 422)
+    })
+    const getFileContent = vi.fn(async () => {
+      throw new GithubError('GitHub 404：Not Found', 404)
+    })
+    const session = await opened(fakeClient({ putFile, getFileContent }))
+    session.setContent('# 我的\n')
+
+    expect(await session.save()).toEqual({
+      kind: 'conflict',
+      conflict: { kind: 'deleted', busy: false, error: null }
+    })
+    expect(session.snapshot()?.conflict).toEqual({
+      kind: 'deleted',
+      busy: false,
+      error: null
+    })
+  })
+
+  it('409/422 后 GET 远端 sha 未变：按校验错误返回 api + detail，不打开冲突面板', async () => {
+    const putFile = vi.fn(async () => {
+      throw new GithubError('GitHub 409：sha does not match', 409, 'sha does not match')
+    })
+    const getFileContent = vi.fn(async () => ({ sha: 'sha-a.md', content: '# 甲\n' }))
+    const session = await opened(fakeClient({ putFile, getFileContent }))
+    session.setContent('# 我的\n')
+
+    expect(await session.save()).toEqual({
+      kind: 'api',
+      detail: 'GitHub 409：sha does not match'
+    })
+    expect(session.snapshot()?.conflict).toBeNull()
+    expect(session.snapshot()?.saving).toBe(false)
+  })
+
+  it('冲突复核读取远端失败：返回失败 outcome（stage remote-read）、草稿保留', async () => {
+    const putFile = vi.fn(async () => {
+      throw new GithubError('GitHub 409：sha does not match', 409, 'sha does not match')
+    })
+    const getFileContent = vi.fn(async () => {
+      throw new GithubError('offline', 'network')
+    })
+    const session = await opened(fakeClient({ putFile, getFileContent }))
+    session.setContent('# 我的\n')
+
+    expect(await session.save()).toEqual({
+      kind: 'network',
+      detail: 'offline',
+      stage: 'remote-read'
+    })
+    expect(session.snapshot()?.conflict).toBeNull()
+    expect(await loadDraft('a.md')).toMatchObject({ content: '# 我的\n' })
+  })
+
+  it('writeBackEnabled 关闭（writeTarget 为 null）：save 被拒且不发请求、不落草稿', async () => {
+    const putFile = vi.fn()
+    const settings = {
+      token: 'ghp_test_dummy',
+      owner: 'me',
+      repo: 'fixtures',
+      writeBackEnabled: false
+    }
+    const { session } = makeSession(() => writeTarget(settings))
+    await session.open({ path: 'a.md', content: '# 甲\n', sha: 'sha-a.md' })
+    session.setContent('# 改\n')
+
+    expect(await session.save()).toEqual({ kind: 'forbidden', detail: 'not-configured' })
+    expect(putFile).not.toHaveBeenCalled()
+    expect(await loadDraft('a.md')).toBeUndefined()
+    expect(session.snapshot()).toMatchObject({ saving: false, dirty: true })
   })
 })
