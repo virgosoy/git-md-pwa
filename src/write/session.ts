@@ -15,7 +15,6 @@ import {
   loadDraft,
   saveDraft
 } from './draft'
-import type { DraftRecord } from './draft'
 import type { WriteTarget } from './access'
 import { classifyWriteError } from './errors'
 import type { WriteFailKind } from './errors'
@@ -176,25 +175,16 @@ function editorDirty(s: ActiveSession): boolean {
 }
 
 function errorMessage(err: unknown): string {
-  if (err instanceof GithubError) return err.message
   return err instanceof Error ? err.message : String(err)
 }
 
-function classifyKind(err: unknown): WriteFailKind {
-  return classifyWriteError(err)
-}
-
 function toFailure(err: unknown, stage?: WriteFailure['stage']): OutcomeFailure {
-  const rawKind = classifyKind(err)
+  const rawKind = classifyWriteError(err)
   const kind: OutcomeFailure['kind'] = rawKind === 'conflict' ? 'api' : rawKind
   const detail =
-    err instanceof GithubError
-      ? kind === 'auth'
-        ? (err.details ?? err.message)
-        : err.message
-      : err instanceof Error
-        ? err.message
-        : String(err)
+    kind === 'auth' && err instanceof GithubError
+      ? (err.details ?? err.message)
+      : errorMessage(err)
   return stage ? { kind, detail, stage } : { kind, detail }
 }
 
@@ -206,7 +196,7 @@ function putWithTimeout(
   return withTimeoutReject(
     target.client.putFile(target.repo, path, input),
     SAVE_TIMEOUT_MS,
-    () => new GithubError('请求超时', 'network')
+    () => new GithubError('timeout', 'network')
   )
 }
 
@@ -268,8 +258,7 @@ export function createWriteSession(deps: WriteSessionDeps): WriteSession {
     if (size > MAX_EDIT_BYTES) return { kind: 'too-large' }
     const raw = stripBom(input.content)
     const base = toLf(raw)
-    let draft: DraftRecord | undefined
-    draft = await loadDraft(input.path)
+    const draft = await loadDraft(input.path)
     clearDraftTimer()
     state = draft
       ? {
@@ -379,7 +368,7 @@ export function createWriteSession(deps: WriteSessionDeps): WriteSession {
       notify()
       return { kind: 'conflict', conflict: { ...s.conflict } }
     } catch (err) {
-      if (classifyKind(err) === 'not-found') {
+      if (classifyWriteError(err) === 'not-found') {
         s.conflict = { kind: 'deleted', busy: false, error: null }
         notify()
         return { kind: 'conflict', conflict: { ...s.conflict } }
@@ -393,7 +382,7 @@ export function createWriteSession(deps: WriteSessionDeps): WriteSession {
   async function save(): Promise<SaveOutcome> {
     const s = state
     if (!s) return { kind: 'unchanged' }
-    if (s.saving) return { kind: 'busy' }
+    if (s.saving || s.conflict) return { kind: 'busy' }
     if (!editorDirty(s)) return { kind: 'unchanged' }
     const target = deps.target()
     if (!target) return { kind: 'forbidden', detail: NOT_CONFIGURED }
@@ -410,7 +399,7 @@ export function createWriteSession(deps: WriteSessionDeps): WriteSession {
       })
       return await afterSaved(s, result.sha, content)
     } catch (err) {
-      const kind = classifyKind(err)
+      const kind = classifyWriteError(err)
       if (kind === 'conflict') {
         const outcome = await checkConflict(s, target, err)
         s.saving = false
@@ -452,7 +441,7 @@ export function createWriteSession(deps: WriteSessionDeps): WriteSession {
       })
       return await afterSaved(s, result.sha, content)
     } catch (err) {
-      const kind = classifyKind(err)
+      const kind = classifyWriteError(err)
       if (kind === 'conflict') {
         return await checkConflict(s, target, err)
       }
@@ -549,7 +538,7 @@ export function createWriteSession(deps: WriteSessionDeps): WriteSession {
         }
         return { kind: 'created', sha: result.sha }
       } catch (err) {
-        if (classifyKind(err) === 'conflict') {
+        if (classifyWriteError(err) === 'conflict') {
           try {
             await target.client.getFileContent(target.repo, path)
             return { kind: 'exists' }

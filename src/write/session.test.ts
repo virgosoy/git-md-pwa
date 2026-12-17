@@ -365,7 +365,7 @@ describe('回写会话 · 保存', () => {
     await waitForPut(putFile)
     await vi.advanceTimersByTimeAsync(SAVE_TIMEOUT_MS)
 
-    expect(await pending).toEqual({ kind: 'network', detail: '请求超时' })
+    expect(await pending).toEqual({ kind: 'network', detail: 'timeout' })
     expect(await loadDraft('a.md')).toMatchObject({ content: '# 改\n' })
     expect(session.snapshot()?.saving).toBe(false)
   })
@@ -829,6 +829,17 @@ describe('回写会话 · 冲突命令', () => {
       conflict: null
     })
   })
+
+  it('冲突面板打开时 save 返回 busy，不发新请求（冲突重入守卫归核心）', async () => {
+    const putFile = vi.fn(async () => {
+      throw new GithubError('GitHub 409：sha does not match', 409)
+    })
+    const session = await toChangedConflict(changedClient(putFile))
+
+    expect(await session.save()).toEqual({ kind: 'busy' })
+    expect(putFile).toHaveBeenCalledTimes(1)
+    expect(session.snapshot()?.conflict).toMatchObject({ kind: 'changed' })
+  })
 })
 
 describe('回写会话 · 新建笔记', () => {
@@ -940,7 +951,7 @@ describe('回写会话 · 新建笔记', () => {
     expect(await session.createNote('b.md')).toEqual({ kind: 'busy' })
 
     await vi.advanceTimersByTimeAsync(SAVE_TIMEOUT_MS)
-    expect(await pending).toEqual({ kind: 'network', detail: '请求超时' })
+    expect(await pending).toEqual({ kind: 'network', detail: 'timeout' })
     expect(session.creating()).toBe(false)
     expect(putFile).toHaveBeenCalledTimes(1)
   })

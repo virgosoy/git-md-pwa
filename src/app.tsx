@@ -14,7 +14,7 @@ import { deriveDirectories, resolveNoteTarget } from './write/newNote'
 import { listDraftPaths, loadDraft } from './write/draft'
 import type { DraftRecord } from './write/draft'
 import { useWriteSession } from './write/useWriteSession'
-import type { SavedOutcome } from './write/session'
+import type { SaveOutcome, SavedOutcome } from './write/session'
 import {
   acceptText,
   closeText,
@@ -519,38 +519,22 @@ export function App() {
     if (text) setNotice(text)
   }
 
-  /** 提交成功后：回填当前阅读内容、刷新列表/草稿标记；镜像回填由核心完成。 */
+  /** 把已确认的本地版本同步到当前阅读内容（镜像回填由核心完成）。 */
+  function syncCurrentVersion(path: string, content: string, sha: string): void {
+    setCurrent((c) => (c && c.path === path ? { ...c, content, sha } : c))
+  }
+
+  /** 提交成功后：回填当前阅读内容、刷新列表/草稿标记。 */
   async function applySaved(outcome: SavedOutcome): Promise<void> {
-    setCurrent((c) =>
-      c && c.path === outcome.path
-        ? { ...c, content: outcome.content, sha: outcome.sha }
-        : c
-    )
+    syncCurrentVersion(outcome.path, outcome.content, outcome.sha)
     await refreshFiles()
     await refreshDraftPaths()
     setCurrentDraft(null)
     setNotice(saveText(outcome))
   }
 
-  async function saveEditor(): Promise<void> {
-    const outcome = await write.save()
-    if (outcome.kind === 'saved') {
-      await applySaved(outcome)
-      return
-    }
-    if (
-      outcome.kind === 'unchanged' ||
-      outcome.kind === 'busy' ||
-      outcome.kind === 'conflict'
-    ) {
-      return
-    }
-    setNotice(saveText(outcome))
-    void refreshDraftPaths()
-  }
-
-  async function overwriteConflict(): Promise<void> {
-    const outcome = await write.overwrite()
+  /** save / overwrite 共用的 outcome 处理：已保存回填；冲突/重入静默；失败提示。 */
+  async function settleSaveOutcome(outcome: SaveOutcome): Promise<void> {
     if (outcome.kind === 'saved') {
       await applySaved(outcome)
       return
@@ -567,14 +551,18 @@ export function App() {
     void refreshDraftPaths()
   }
 
+  async function saveEditor(): Promise<void> {
+    await settleSaveOutcome(await write.save())
+  }
+
+  async function overwriteConflict(): Promise<void> {
+    await settleSaveOutcome(await write.overwrite())
+  }
+
   async function acceptRemoteVersion(): Promise<void> {
     const outcome = await write.acceptRemote()
     if (outcome.kind !== 'accepted') return
-    setCurrent((c) =>
-      c && c.path === outcome.path
-        ? { ...c, content: outcome.content, sha: outcome.sha }
-        : c
-    )
+    syncCurrentVersion(outcome.path, outcome.content, outcome.sha)
     setCurrentDraft(null)
     await refreshFiles()
     await refreshDraftPaths()
@@ -584,11 +572,7 @@ export function App() {
   async function discardConflict(): Promise<void> {
     const conflict = write.session?.conflict
     if (!conflict) return
-    if (
-      conflict.kind === 'changed' &&
-      conflict.remoteSha &&
-      conflict.remoteContent != null
-    ) {
+    if (conflict.kind === 'changed') {
       await acceptRemoteVersion()
       return
     }
