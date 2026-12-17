@@ -181,7 +181,7 @@ function errorMessage(err: unknown): string {
 }
 
 function classifyKind(err: unknown): WriteFailKind {
-  return classifyWriteError(err).kind
+  return classifyWriteError(err)
 }
 
 function toFailure(err: unknown, stage?: WriteFailure['stage']): OutcomeFailure {

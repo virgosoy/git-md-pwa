@@ -2,28 +2,28 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/ho
 import { SettingsView } from './settings/SettingsView'
 import type { AppSettings } from './settings/store'
 import { isConfigured, loadSettings, saveSettings } from './settings/store'
-import { getFile, loadFiles, upsertFile } from './mirror/store'
+import { getFile, loadFiles } from './mirror/store'
 import type { StoredFile } from './mirror/store'
 import { EditorView } from './editor/EditorView'
 import { ConflictPanel } from './write/ConflictPanel'
 import { NewNotePanel } from './write/NewNotePanel'
 import type { NewNoteInput } from './write/NewNotePanel'
-import { classifyWriteError } from './write/errors'
-import { createNote, submitNote } from './write/submit'
 import { githubTarget, writeTarget } from './write/access'
 import type { WriteTarget } from './write/access'
 import { deriveDirectories, resolveNoteTarget } from './write/newNote'
-import { applyEol, detectEol, stripBom, toLf } from './lib/eol'
-import type { Eol } from './lib/eol'
-import {
-  DRAFT_SAVE_DELAY_MS,
-  MAX_EDIT_BYTES,
-  deleteDraft,
-  listDraftPaths,
-  loadDraft,
-  saveDraft
-} from './write/draft'
+import { listDraftPaths, loadDraft } from './write/draft'
 import type { DraftRecord } from './write/draft'
+import { useWriteSession } from './write/useWriteSession'
+import type { SavedOutcome } from './write/session'
+import {
+  acceptText,
+  closeText,
+  conflictErrorText,
+  createText,
+  discardText,
+  openText,
+  saveText
+} from './write/messages'
 import { NotesList } from './notes/NotesList'
 import { buildBacklinks } from './notes/backlinks'
 import type { BacklinkSource } from './notes/backlinks'
@@ -56,25 +56,6 @@ interface OpenNote {
   sha: string
 }
 
-/** 回写编辑器状态（正文为 textarea 的 LF 形式） */
-interface EditorState {
-  path: string
-  content: string
-  /** 可确知的基准正文（LF）；草稿基于更早版本时为 null（必定视为有改动） */
-  baseContent: string | null
-  baseSha: string
-  eol: Eol
-}
-
-/** 保存冲突：远端已变化或已删除 */
-interface ConflictState {
-  kind: 'changed' | 'deleted'
-  remoteSha?: string
-  remoteContent?: string
-  busy: boolean
-  error: string | null
-}
-
 /** 滚动位置写入的 trailing debounce，避免每个滚动 tick 都写 IDB */
 const SCROLL_SAVE_DELAY = 300
 
@@ -86,14 +67,6 @@ const ASSET_REFRESH_DEBOUNCE_MS = 300
 
 /** 稳定的空反向链接（避免每次渲染生成新数组触发阅读器 shadow 重建） */
 const NO_BACKLINKS: BacklinkSource[] = []
-
-/** 新建失败文案：403/网络用固定提示，401 与其它沿用分类后的 message。 */
-function createFailureMessage(err: unknown): string {
-  const failure = classifyWriteError(err)
-  if (failure.kind === 'forbidden' || failure.kind === 'auth') return failure.message
-  if (failure.kind === 'network') return '新建失败，需要联网后再试'
-  return err instanceof Error && err.message ? err.message : '新建失败，请稍后再试'
-}
 
 export function App() {
   const updates = useUpdate()
@@ -107,22 +80,24 @@ export function App() {
   const [notice, setNotice] = useState<string | null>(null)
   const [draftPaths, setDraftPaths] = useState<ReadonlySet<string>>(new Set())
   const [currentDraft, setCurrentDraft] = useState<DraftRecord | null>(null)
-  const [editor, setEditor] = useState<EditorState | null>(null)
-  const [saving, setSaving] = useState(false)
-  const [conflict, setConflict] = useState<ConflictState | null>(null)
   // 27 · 新建笔记弹层（入口只在本页顶栏；失败保留弹层与输入）
   const [newNoteOpen, setNewNoteOpen] = useState(false)
-  const [newNoteBusy, setNewNoteBusy] = useState(false)
   const [newNoteError, setNewNoteError] = useState<string | null>(null)
-  const draftTimer = useRef<number | null>(null)
+  // 30 · 回写会话：写权限门控（writeTarget != null）同时用于 UI 与写命令；
+  // hook 暴露会话快照与命令，草稿防抖/重入守卫/冲突状态都归核心
+  const writeAccess = writeTarget(settings)
+  const writeAccessRef = useRef<WriteTarget | null>(null)
+  writeAccessRef.current = writeAccess
+  const write = useWriteSession({
+    target: () => writeAccessRef.current,
+    onDraftSaved: () => {
+      void refreshDraftPaths()
+    },
+    onDraftError: () => setNotice('草稿保存失败，请勿离开页面')
+  })
+  const { flush: flushDraft } = write
   const readerScrollRef = useRef(0)
-  const editorRef = useRef<EditorState | null>(null)
-  editorRef.current = editor
-  // 同步守卫：状态更新是异步的，双击可能在重渲染前再次进入提交
-  const savingRef = useRef(false)
-  const conflictBusyRef = useRef(false)
-  // 新建的防重入守卫与「本次会话记住上次目录」（不写入设置）
-  const newNoteBusyRef = useRef(false)
+  // 「本次会话记住上次目录」（不写入设置）
   const lastNewNoteDir = useRef('/')
   const scrollTimer = useRef<number | undefined>(undefined)
   const mainRef = useRef<HTMLElement>(null)
@@ -146,16 +121,10 @@ export function App() {
     }
   }, [current])
 
-  // 26 · 切后台/页面关闭前立即落草稿：500ms 防抖窗口内也可能被 iOS 挂起
+  // 26 · 切后台/页面关闭前立即落草稿：核心拥有防抖与 flush，App 只把事件接过去
   useEffect(() => {
     function flushDraftNow(): void {
-      const ed = editorRef.current
-      if (!ed) return
-      if (draftTimer.current != null) {
-        window.clearTimeout(draftTimer.current)
-        draftTimer.current = null
-      }
-      void persistDraft(ed).catch(() => {})
+      void flushDraft()
     }
     function onVisibility(): void {
       if (document.visibilityState === 'hidden') flushDraftNow()
@@ -166,7 +135,7 @@ export function App() {
       document.removeEventListener('visibilitychange', onVisibility)
       window.removeEventListener('pagehide', flushDraftNow)
     }
-  }, [])
+  }, [flushDraft])
 
   // 同步状态（票 04）
   const settingsRef = useRef<AppSettings | null>(null)
@@ -438,35 +407,6 @@ export function App() {
     }
   }
 
-  function clearDraftTimer(): void {
-    if (draftTimer.current != null) {
-      window.clearTimeout(draftTimer.current)
-      draftTimer.current = null
-    }
-  }
-
-  function editorDirty(ed: EditorState): boolean {
-    return ed.baseContent === null || toLf(ed.content) !== ed.baseContent
-  }
-
-  async function persistDraft(ed: EditorState): Promise<void> {
-    if (ed.baseContent !== null && toLf(ed.content) === ed.baseContent) {
-      await deleteDraft(ed.path)
-    } else {
-      await saveDraft({
-        path: ed.path,
-        content: toLf(ed.content),
-        baseSha: ed.baseSha,
-        eol: ed.eol,
-        updatedAt: Date.now()
-      })
-    }
-  }
-
-  function currentWriteTarget(): WriteTarget | null {
-    return writeTarget(settings)
-  }
-
   // ── 27 · 新建笔记 ─────────────────────────────────────────────────────
 
   function openNewNote(): void {
@@ -475,37 +415,12 @@ export function App() {
   }
 
   function closeNewNote(): void {
-    if (newNoteBusyRef.current) return
+    if (write.creating) return
     setNewNoteOpen(false)
     setNewNoteError(null)
-  }
-
-  /** 创建成功后：回填镜像、刷新列表、清搜索词，然后直接进编辑器（不整树同步）。 */
-  async function afterCreated(path: string, sha: string): Promise<void> {
-    try {
-      await upsertFile({ path, sha, content: '', size: 0, status: 'ok' })
-    } catch {
-      // 本地回填失败不阻断创建结果；下次同步按 sha 校准
-    }
-    // 与 openNote 一致：离开首页时记住列表滚动位置
-    homeScrollTop.current = mainRef.current?.scrollTop ?? 0
-    setNewNoteOpen(false)
-    setNewNoteError(null)
-    setQuery('')
-    setNotice(null)
-    setFindOpen(false)
-    setCurrent({ path, content: '', scrollTop: 0, sha })
-    setEditor({ path, content: '', baseContent: '', baseSha: sha, eol: 'lf' })
-    // 最近打开/列表/草稿状态都属于本地附属信息：失败不影响已创建的结果
-    await Promise.all([
-      refreshFiles(),
-      recordOpen(path).then(refreshRecent).catch(() => {}),
-      refreshCurrentDraft(path)
-    ])
   }
 
   async function handleCreateNote(input: NewNoteInput): Promise<void> {
-    if (newNoteBusyRef.current) return
     // 与弹层预览共用同一个解析函数；新目录的中间层由同一个 commit 带出
     // （Git 不存空目录，ADR-0005）。
     const target = resolveNoteTarget(input.baseDir, input.rawDir, input.rawName)
@@ -518,104 +433,61 @@ export function App() {
       return
     }
     const path = target.path
-    newNoteBusyRef.current = true
-    setNewNoteBusy(true)
     setNewNoteError(null)
-    try {
-      // 本地镜像已有同 path：不发请求
-      let existing: StoredFile | undefined
-      try {
-        existing = await getFile(path)
-      } catch {
-        setNewNoteError('读取本机镜像失败，请稍后再试')
-        return
-      }
-      if (existing) {
-        setNewNoteError('已存在同名笔记')
-        return
-      }
-      const target = currentWriteTarget()
-      if (!target) {
-        setNewNoteError('请先在设置里填写令牌与仓库')
-        return
-      }
-      // 只记住父目录：新建出的目录要等 refreshFiles 后才进入下拉，
-      // 若记成新目录，快速再开弹层时 select 会指向不存在的 option。
-      lastNewNoteDir.current = input.baseDir
-      try {
-        const result = await createNote(target.client, target.repo, path)
-        await afterCreated(path, result.sha)
-      } catch (err) {
-        // 409/422：GET 确认远端是否已存在；存在则按重名提示，不覆盖、不自动改名
-        if (classifyWriteError(err).kind === 'conflict') {
-          try {
-            await target.client.getFileContent(target.repo, path)
-            setNewNoteError('已存在同名笔记')
-          } catch {
-            setNewNoteError(createFailureMessage(err))
-          }
-          return
-        }
-        setNewNoteError(createFailureMessage(err))
-      }
-    } finally {
-      newNoteBusyRef.current = false
-      setNewNoteBusy(false)
+    // 只记住父目录：新建出的目录要等 refreshFiles 后才进入下拉，
+    // 若记成新目录，快速再开弹层时 select 会指向不存在的 option。
+    lastNewNoteDir.current = input.baseDir
+    const outcome = await write.createNote(path)
+    if (outcome.kind === 'busy') return
+    if (outcome.kind === 'created') {
+      const opened = await write.open({ path, content: '', sha: outcome.sha })
+      if (opened.kind !== 'opened') return
+      // 与 openNote 一致：离开首页时记住列表滚动位置
+      homeScrollTop.current = mainRef.current?.scrollTop ?? 0
+      setNewNoteOpen(false)
+      setNewNoteError(null)
+      setQuery('')
+      setNotice(null)
+      setFindOpen(false)
+      setCurrent({ path, content: '', scrollTop: 0, sha: outcome.sha })
+      // 最近打开/列表/草稿状态都属于本地附属信息：失败不影响已创建的结果
+      await Promise.all([
+        refreshFiles(),
+        recordOpen(path).then(refreshRecent).catch(() => {}),
+        refreshCurrentDraft(path)
+      ])
+      return
     }
+    const text = createText(outcome)
+    if (text) setNewNoteError(text)
   }
 
-  function handleEditorInput(text: string): void {
-    const ed = editor
-    if (!ed) return
-    const next = { ...ed, content: text }
-    setEditor(next)
-    clearDraftTimer()
-    draftTimer.current = window.setTimeout(() => {
-      draftTimer.current = null
-      void persistDraft(next)
-        .then(() => refreshDraftPaths())
-        .catch(() => setNotice('草稿保存失败，请勿离开页面'))
-    }, DRAFT_SAVE_DELAY_MS)
-  }
+  // ── 26 · 回写：编辑器、提交与冲突 ─────────────────────────────────────
 
   async function openEditor(): Promise<void> {
     const cur = current
-    if (!cur || !settings) return
-    if (!settings.writeBackEnabled || !settings.token) return
+    if (!cur || writeTarget(settings) == null) return
     const file = await getFile(cur.path)
     if (!file || file.status !== 'ok') {
       setNotice('这篇笔记尚未镜像，暂时无法编辑')
       return
     }
-    if (file.size > MAX_EDIT_BYTES) {
-      setNotice('文件过大，暂不支持手机编辑')
+    let outcome
+    try {
+      outcome = await write.open({
+        path: file.path,
+        content: file.content,
+        sha: file.sha,
+        size: file.size
+      })
+    } catch {
       return
     }
-    const raw = stripBom(file.content)
-    const base = toLf(raw)
-    const draft = await loadDraft(file.path)
-    clearDraftTimer()
-    setSaving(false)
-    setConflict(null)
+    if (outcome.kind === 'too-large') {
+      setNotice(openText(outcome))
+      return
+    }
     setFindOpen(false)
-    setEditor(
-      draft
-        ? {
-            path: file.path,
-            content: toLf(draft.content),
-            // 草稿基于当前镜像版本时，才确知基准正文；否则视为必定有改动
-            baseContent: draft.baseSha === file.sha ? base : null,
-            baseSha: draft.baseSha,
-            eol: draft.eol
-          }
-        : {
-            path: file.path,
-            content: base,
-            baseContent: base,
-            baseSha: file.sha,
-            eol: detectEol(raw)
-          }
-    )
     // 阅读器即将卸载：把当前滚动位置带进 current，返回时按它还原
     setCurrent((c) =>
       c && c.path === file.path ? { ...c, scrollTop: readerScrollRef.current } : c
@@ -623,202 +495,108 @@ export function App() {
   }
 
   async function closeEditor(): Promise<void> {
-    const ed = editor
-    if (!ed || savingRef.current) return
-    clearDraftTimer()
-    try {
-      await persistDraft(ed)
-    } catch {
-      setNotice('草稿保存失败，请重试')
+    const path = write.session?.path ?? null
+    const outcome = await write.close()
+    if (outcome.kind === 'closed') {
+      await refreshDraftPaths()
+      if (path) await refreshCurrentDraft(path)
       return
     }
-    setEditor(null)
-    setConflict(null)
-    await refreshDraftPaths()
-    await refreshCurrentDraft(ed.path)
+    const text = closeText(outcome)
+    if (text) setNotice(text)
   }
 
   async function discardEditor(): Promise<void> {
-    const ed = editor
-    if (!ed || savingRef.current) return
-    clearDraftTimer()
-    try {
-      await deleteDraft(ed.path)
-    } catch {
-      setNotice('丢弃草稿失败，请重试')
+    const path = write.session?.path ?? null
+    const outcome = await write.discard()
+    if (outcome.kind === 'discarded') {
+      await refreshDraftPaths()
+      if (path) await refreshCurrentDraft(path)
+      setNotice(discardText(outcome, false))
       return
     }
-    setEditor(null)
-    setConflict(null)
-    await refreshDraftPaths()
-    await refreshCurrentDraft(ed.path)
-    setNotice('草稿已丢弃')
+    const text = discardText(outcome, false)
+    if (text) setNotice(text)
   }
 
-  /** 提交/加载远端成功后：回填本地镜像与当前阅读内容；镜像写失败交给下次同步校准。 */
-  async function storeLocalVersion(
-    path: string,
-    content: string,
-    sha: string
-  ): Promise<void> {
-    const size = new TextEncoder().encode(content).byteLength
-    try {
-      await upsertFile({ path, sha, content, size, status: 'ok' })
-    } catch {
-      // 镜像回填失败不阻断提交结果；下次同步按 sha 校准
-    }
-    setCurrent((c) => (c && c.path === path ? { ...c, content, sha } : c))
-  }
-
-  async function afterSaved(
-    ed: EditorState,
-    newSha: string,
-    contentWithEol: string
-  ): Promise<void> {
-    // 提交已经成功：先清草稿，避免本地写库失败导致重复提交
-    await deleteDraft(ed.path).catch(() => {})
-    await storeLocalVersion(ed.path, contentWithEol, newSha)
-    setEditor({ ...ed, baseContent: toLf(ed.content), baseSha: newSha })
-    setConflict(null)
+  /** 提交成功后：回填当前阅读内容、刷新列表/草稿标记；镜像回填由核心完成。 */
+  async function applySaved(outcome: SavedOutcome): Promise<void> {
+    setCurrent((c) =>
+      c && c.path === outcome.path
+        ? { ...c, content: outcome.content, sha: outcome.sha }
+        : c
+    )
     await refreshFiles()
     await refreshDraftPaths()
     setCurrentDraft(null)
-    setNotice('已提交')
-  }
-
-  async function resolveWriteConflict(
-    ed: EditorState,
-    target: WriteTarget,
-    fallbackMessage: string
-  ): Promise<void> {
-    try {
-      const remote = await target.client.getFileContent(target.repo, ed.path)
-      if (remote.sha === ed.baseSha) {
-        // PUT 报 409/422 但远端 sha 没变：多半是校验错误而非冲突
-        setConflict(null)
-        setNotice(fallbackMessage)
-        return
-      }
-      setConflict({
-        kind: 'changed',
-        remoteSha: remote.sha,
-        remoteContent: remote.content,
-        busy: false,
-        error: null
-      })
-    } catch (err) {
-      if (classifyWriteError(err).kind === 'not-found') {
-        setConflict({ kind: 'deleted', busy: false, error: null })
-      } else {
-        setConflict(null)
-        setNotice('远端版本读取失败，草稿已保留；请稍后再试')
-      }
-    }
+    setNotice(saveText(outcome))
   }
 
   async function saveEditor(): Promise<void> {
-    const ed = editor
-    if (!ed || savingRef.current || !editorDirty(ed)) return
-    const target = currentWriteTarget()
-    if (!target) {
-      setNotice('请先在设置里填写令牌与仓库')
+    const outcome = await write.save()
+    if (outcome.kind === 'saved') {
+      await applySaved(outcome)
       return
     }
-    savingRef.current = true
-    setSaving(true)
-    clearDraftTimer()
-    try {
-      await persistDraft(ed)
-      const content = applyEol(ed.content, ed.eol)
-      const result = await submitNote(target.client, target.repo, {
-        path: ed.path,
-        content,
-        sha: ed.baseSha
-      })
-      await afterSaved(ed, result.sha, content)
-    } catch (err) {
-      const failure = classifyWriteError(err)
-      if (failure.kind === 'conflict') {
-        await resolveWriteConflict(ed, target, err instanceof Error ? err.message : failure.message)
-      } else if (failure.kind === 'network') {
-        setNotice('已存草稿，联网后再保存')
-        void refreshDraftPaths()
-      } else {
-        setNotice(failure.message)
-        void refreshDraftPaths()
-      }
-    } finally {
-      savingRef.current = false
-      setSaving(false)
+    if (
+      outcome.kind === 'unchanged' ||
+      outcome.kind === 'busy' ||
+      outcome.kind === 'conflict'
+    ) {
+      return
     }
+    setNotice(saveText(outcome))
+    void refreshDraftPaths()
   }
 
   async function overwriteConflict(): Promise<void> {
-    const ed = editor
-    const c = conflict
-    if (!ed || !c || c.busy || conflictBusyRef.current) return
-    const target = currentWriteTarget()
-    if (!target) return
-    conflictBusyRef.current = true
-    setConflict({ ...c, busy: true, error: null })
-    try {
-      const content = applyEol(ed.content, ed.eol)
-      const result = await submitNote(target.client, target.repo, {
-        path: ed.path,
-        content,
-        sha: c.kind === 'changed' ? c.remoteSha : undefined
-      })
-      await afterSaved(ed, result.sha, content)
-    } catch (err) {
-      const failure = classifyWriteError(err)
-      if (failure.kind === 'conflict') {
-        await resolveWriteConflict(ed, target, err instanceof Error ? err.message : failure.message)
-      } else {
-        setConflict({ ...c, busy: false, error: failure.message })
-      }
-    } finally {
-      conflictBusyRef.current = false
+    const outcome = await write.overwrite()
+    if (outcome.kind === 'saved') {
+      await applySaved(outcome)
+      return
     }
+    if (
+      outcome.kind === 'conflict' ||
+      outcome.kind === 'busy' ||
+      outcome.kind === 'unchanged'
+    ) {
+      return
+    }
+    // 冲突已关闭的非冲突失败（如 409 但远端 sha 未变 / 复核读取失败）
+    setNotice(saveText(outcome))
+    void refreshDraftPaths()
+  }
+
+  async function acceptRemoteVersion(): Promise<void> {
+    const outcome = await write.acceptRemote()
+    if (outcome.kind !== 'accepted') return
+    setCurrent((c) =>
+      c && c.path === outcome.path
+        ? { ...c, content: outcome.content, sha: outcome.sha }
+        : c
+    )
+    setCurrentDraft(null)
+    await refreshFiles()
+    await refreshDraftPaths()
+    setNotice(acceptText(outcome))
   }
 
   async function discardConflict(): Promise<void> {
-    const ed = editor
-    const c = conflict
-    if (!ed || !c || conflictBusyRef.current) return
-    conflictBusyRef.current = true
-    try {
-      if (c.kind === 'changed' && c.remoteSha && c.remoteContent != null) {
-        const remoteSha = c.remoteSha
-        const remoteContent = c.remoteContent
-        try {
-          await deleteDraft(ed.path)
-        } catch {
-          setConflict({ ...c, busy: false, error: '加载远端版本失败，请重试' })
-          return
-        }
-        await storeLocalVersion(ed.path, remoteContent, remoteSha)
-        setEditor(null)
-        setConflict(null)
-        setCurrentDraft(null)
-        await refreshFiles()
-        await refreshDraftPaths()
-        setNotice('已加载远端版本')
-        return
-      }
-
-      try {
-        await deleteDraft(ed.path)
-      } catch {
-        setConflict({ ...c, busy: false, error: '丢弃草稿失败，请重试' })
-        return
-      }
-      setEditor(null)
-      setConflict(null)
+    const conflict = write.session?.conflict
+    if (!conflict) return
+    if (
+      conflict.kind === 'changed' &&
+      conflict.remoteSha &&
+      conflict.remoteContent != null
+    ) {
+      await acceptRemoteVersion()
+      return
+    }
+    const outcome = await write.discard()
+    if (outcome.kind === 'discarded') {
       setCurrentDraft(null)
       await refreshDraftPaths()
-      setNotice('已放弃草稿；该文件在远端已不存在，下次同步会移除')
-    } finally {
-      conflictBusyRef.current = false
+      setNotice(discardText(outcome, true))
     }
   }
 
@@ -860,29 +638,30 @@ export function App() {
     downloadingAssets != null && current != null && downloadingAssets.path === current.path
   // 回写开关 + 令牌 + owner/repo 齐全才露出编辑能力；与写命令门控同源（writeTarget），
   // 缺仓库信息时不显示「＋」/✏️（否则点开才在弹层里报错）。>1MB 的笔记点 ✏️ 时提示只读
-  const writeUi = writeTarget(settings) != null
+  const writeUi = writeAccess != null
+  const session = write.session
+  const conflict = session?.conflict ?? null
   const canEditCurrent = writeUi && current != null
   const showDraftBanner = writeUi && current != null && currentDraft?.path === current.path
-  const editorIsDirty = editor != null && editorDirty(editor)
   // 29：只取当前笔记的条目；无条目传稳定空数组（阅读器不渲染区块）
   const currentBacklinks = current ? backlinks.get(current.path) ?? NO_BACKLINKS : NO_BACKLINKS
 
   return (
     <div class="app">
       <header class="app__header">
-        {editor ? (
+        {session ? (
           <>
-            <button class="btn" onClick={() => void closeEditor()} disabled={saving}>
+            <button class="btn" onClick={() => void closeEditor()} disabled={session.saving}>
               ‹ 返回
             </button>
-            <h1 class="app__title app__title--trunc">{editor.path}</h1>
+            <h1 class="app__title app__title--trunc">{session.path}</h1>
             <div class="app__actions">
               <button
                 class="btn"
                 onClick={() => void saveEditor()}
-                disabled={saving || !editorIsDirty}
+                disabled={session.saving || !session.dirty}
               >
-                {saving ? '保存中…' : '保存'}
+                {session.saving ? '保存中…' : '保存'}
               </button>
             </div>
           </>
@@ -956,14 +735,14 @@ export function App() {
 
       <main
         ref={mainRef}
-        class={current || editor ? 'app__main app__main--flush' : 'app__main'}
+        class={current || session ? 'app__main app__main--flush' : 'app__main'}
       >
-        {editor ? (
+        {session ? (
           <EditorView
-            path={editor.path}
-            value={editor.content}
-            saving={saving}
-            onInput={handleEditorInput}
+            path={session.path}
+            value={session.content}
+            saving={session.saving}
+            onInput={write.setContent}
             onDiscard={() => void discardEditor()}
             assetLoader={assetLoader}
             autoDownloadAssets={settings?.autoDownloadAssets ?? true}
@@ -1080,10 +859,12 @@ export function App() {
           kind={conflict.kind}
           remoteContent={conflict.remoteContent}
           busy={conflict.busy}
-          error={conflict.error}
+          error={
+            conflict.error ? conflictErrorText(conflict.error, conflict.kind) : null
+          }
           onOverwrite={() => void overwriteConflict()}
           onDiscard={() => void discardConflict()}
-          onCancel={() => setConflict(null)}
+          onCancel={write.cancelConflict}
         />
       )}
 
@@ -1091,7 +872,7 @@ export function App() {
         <NewNotePanel
           directories={newNoteDirs}
           initialDir={lastNewNoteDir.current}
-          busy={newNoteBusy}
+          busy={write.creating}
           error={newNoteError}
           onDirChange={(dir) => {
             lastNewNoteDir.current = dir

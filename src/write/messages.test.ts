@@ -28,6 +28,8 @@ describe('回写文案映射', () => {
     expect(failureText({ kind: 'too-large' })).toBe('文件过大，GitHub 拒绝了这次提交')
     expect(failureText({ kind: 'conflict' })).toBe('远端文件已更新')
     expect(failureText({ kind: 'api', detail: 'server' })).toBe('server')
+    expect(failureText({ kind: 'api', detail: 'boom' })).toBe('boom')
+    expect(failureText({ kind: 'api', detail: 'x' })).toBe('x')
   })
 
   it('open / close 文案', () => {
