@@ -6,6 +6,7 @@ import type {
   CloseOutcome,
   ConflictError,
   ConflictSnapshot,
+  CreateOutcome,
   DiscardOutcome,
   OpenOutcome,
   SaveOutcome,
@@ -77,4 +78,21 @@ export function conflictErrorText(
     return kind === 'changed' ? '加载远端版本失败，请重试' : '丢弃草稿失败，请重试'
   }
   return failureText(error)
+}
+
+export function createText(outcome: CreateOutcome): string | null {
+  switch (outcome.kind) {
+    case 'created':
+    case 'busy':
+      return null
+    case 'exists':
+      return '已存在同名笔记'
+    default:
+      if (outcome.stage === 'mirror-read') return '读取本机镜像失败，请稍后再试'
+      if (outcome.kind === 'network') return '新建失败，需要联网后再试'
+      if (outcome.kind === 'auth' || outcome.kind === 'forbidden') {
+        return failureText(outcome)
+      }
+      return outcome.detail || '新建失败，请稍后再试'
+  }
 }

@@ -3,6 +3,7 @@ import {
   acceptText,
   closeText,
   conflictErrorText,
+  createText,
   discardText,
   failureText,
   openText,
@@ -80,6 +81,29 @@ describe('回写文案映射', () => {
     expect(conflictErrorText({ kind: 'network' }, 'changed')).toBe('网络错误或请求超时')
     expect(conflictErrorText({ kind: 'forbidden', detail: 'nope' }, 'changed')).toBe(
       '当前令牌没有写权限，请到设置换成 Contents: Read and write 的令牌'
+    )
+  })
+
+  it('create 文案：成功 / 重名 / 网络 / 权限 / 其他失败 / 读取本机镜像失败', () => {
+    expect(createText({ kind: 'created', sha: 'newsha' })).toBeNull()
+    expect(createText({ kind: 'busy' })).toBeNull()
+    expect(createText({ kind: 'exists' })).toBe('已存在同名笔记')
+    expect(createText({ kind: 'network' })).toBe('新建失败，需要联网后再试')
+    expect(createText({ kind: 'auth', detail: 'Bad credentials' })).toBe(
+      '令牌无效或已过期：Bad credentials。请到设置更新令牌'
+    )
+    expect(createText({ kind: 'forbidden', detail: 'nope' })).toBe(
+      '当前令牌没有写权限，请到设置换成 Contents: Read and write 的令牌'
+    )
+    expect(createText({ kind: 'forbidden', detail: 'not-configured' })).toBe(
+      '请先在设置里填写令牌与仓库'
+    )
+    expect(createText({ kind: 'api', detail: "GitHub 422：sha wasn't supplied" })).toBe(
+      "GitHub 422：sha wasn't supplied"
+    )
+    expect(createText({ kind: 'api' })).toBe('新建失败，请稍后再试')
+    expect(createText({ kind: 'api', stage: 'mirror-read' })).toBe(
+      '读取本机镜像失败，请稍后再试'
     )
   })
 })

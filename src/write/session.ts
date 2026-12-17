@@ -7,7 +7,7 @@ import type { PutFileInput, PutFileResult } from '../github/client'
 import { withTimeoutReject } from '../lib/async'
 import { applyEol, detectEol, stripBom, toLf } from '../lib/eol'
 import type { Eol } from '../lib/eol'
-import { upsertFile } from '../mirror/store'
+import { getFile, upsertFile } from '../mirror/store'
 import {
   DRAFT_SAVE_DELAY_MS,
   MAX_EDIT_BYTES,
@@ -19,6 +19,7 @@ import type { DraftRecord } from './draft'
 import type { WriteTarget } from './access'
 import { classifyWriteError } from './errors'
 import type { WriteFailKind } from './errors'
+import { buildCreateMessage } from './newNote'
 
 export const SAVE_TIMEOUT_MS = 30_000
 
@@ -119,6 +120,17 @@ export type DiscardOutcome =
   | { kind: 'unchanged' }
   | { kind: 'draft-failed' }
 
+export interface CreatedOutcome {
+  kind: 'created'
+  sha: string
+}
+
+export type CreateOutcome =
+  | CreatedOutcome
+  | { kind: 'exists' }
+  | { kind: 'busy' }
+  | OutcomeFailure
+
 export interface WriteSessionDeps {
   /** 当前写目标（access.writeTarget 的产物）；为 null 时写命令被拒 */
   target: () => WriteTarget | null
@@ -141,6 +153,7 @@ export interface WriteSession {
   discard(): Promise<DiscardOutcome>
   cancelConflict(): void
   close(): Promise<CloseOutcome>
+  createNote(path: string): Promise<CreateOutcome>
 }
 
 interface ActiveSession {
@@ -221,6 +234,7 @@ async function persistDraft(s: ActiveSession): Promise<void> {
 
 export function createWriteSession(deps: WriteSessionDeps): WriteSession {
   let state: ActiveSession | null = null
+  let creating = false
   let draftTimer: ReturnType<typeof setTimeout> | null = null
   const listeners = new Set<() => void>()
 
@@ -508,9 +522,52 @@ export function createWriteSession(deps: WriteSessionDeps): WriteSession {
     notify()
   }
 
+  async function createNote(path: string): Promise<CreateOutcome> {
+    if (creating) return { kind: 'busy' }
+    creating = true
+    notify()
+    try {
+      // 本地镜像已有同 path：不发请求
+      let existing
+      try {
+        existing = await getFile(path)
+      } catch {
+        return { kind: 'api', stage: 'mirror-read' }
+      }
+      if (existing) return { kind: 'exists' }
+      const target = deps.target()
+      if (!target) return { kind: 'forbidden', detail: NOT_CONFIGURED }
+      try {
+        const result = await putWithTimeout(target, path, {
+          content: '',
+          message: buildCreateMessage(path)
+        })
+        try {
+          await upsertFile({ path, sha: result.sha, content: '', size: 0, status: 'ok' })
+        } catch {
+          // 本地回填失败不阻断创建结果；下次同步按 sha 校准
+        }
+        return { kind: 'created', sha: result.sha }
+      } catch (err) {
+        if (classifyKind(err) === 'conflict') {
+          try {
+            await target.client.getFileContent(target.repo, path)
+            return { kind: 'exists' }
+          } catch {
+            return { kind: 'api', detail: errorMessage(err) }
+          }
+        }
+        return toFailure(err)
+      }
+    } finally {
+      creating = false
+      notify()
+    }
+  }
+
   return {
     snapshot,
-    creating: () => false,
+    creating: () => creating,
     subscribe(listener) {
       listeners.add(listener)
       return () => listeners.delete(listener)
@@ -523,6 +580,7 @@ export function createWriteSession(deps: WriteSessionDeps): WriteSession {
     acceptRemote,
     discard,
     cancelConflict,
-    close
+    close,
+    createNote
   }
 }

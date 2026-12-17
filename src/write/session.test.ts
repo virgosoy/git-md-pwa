@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { GithubError } from '../github/client'
 import type { GithubClient } from '../github/client'
-import { getFile } from '../mirror/store'
+import { getFile, upsertFile } from '../mirror/store'
 import { writeTarget } from './access'
 import type { WriteTarget } from './access'
 import {
@@ -828,5 +828,120 @@ describe('回写会话 · 冲突命令', () => {
       dirty: true,
       conflict: null
     })
+  })
+})
+
+describe('回写会话 · 新建笔记', () => {
+  beforeEach(async () => {
+    await wipeDb()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('createNote 成功：空正文、不带 sha、提交说明为「手机新建：<path>」，回填镜像但不自动开会话', async () => {
+    const putFile = vi.fn(async () => ({ sha: 'newsha' }))
+    const { session } = makeSession(() => targetOf(fakeClient({ putFile })))
+
+    const outcome = await session.createNote('notes/哑值.md')
+
+    expect(outcome).toEqual({ kind: 'created', sha: 'newsha' })
+    expect(putFile).toHaveBeenCalledWith(repo, 'notes/哑值.md', {
+      content: '',
+      message: '手机新建：notes/哑值.md'
+    })
+    expect(await getFile('notes/哑值.md')).toEqual({
+      path: 'notes/哑值.md',
+      sha: 'newsha',
+      content: '',
+      size: 0,
+      status: 'ok'
+    })
+    expect(session.snapshot()).toBeNull()
+    expect(session.creating()).toBe(false)
+  })
+
+  it('本地镜像已有同 path：返回 exists，不发请求', async () => {
+    await upsertFile({
+      path: 'notes/同名.md',
+      sha: 'local',
+      content: '# 已存在\n',
+      size: 12,
+      status: 'ok'
+    })
+    const putFile = vi.fn()
+    const { session } = makeSession(() => targetOf(fakeClient({ putFile })))
+
+    expect(await session.createNote('notes/同名.md')).toEqual({ kind: 'exists' })
+    expect(putFile).not.toHaveBeenCalled()
+    expect(await getFile('notes/同名.md')).toMatchObject({ sha: 'local' })
+  })
+
+  it('409/422 后 GET 确认远端存在：返回 exists，不覆盖', async () => {
+    const putFile = vi.fn(async () => {
+      throw new GithubError("GitHub 422：sha wasn't supplied", 422, "sha wasn't supplied")
+    })
+    const getFileContent = vi.fn(async () => ({ sha: 'remote', content: '' }))
+    const { session } = makeSession(() =>
+      targetOf(fakeClient({ putFile, getFileContent }))
+    )
+
+    expect(await session.createNote('远端已有.md')).toEqual({ kind: 'exists' })
+    expect(putFile).toHaveBeenCalledTimes(1)
+    expect(getFileContent).toHaveBeenCalledWith(repo, '远端已有.md')
+    expect(await getFile('远端已有.md')).toBeUndefined()
+  })
+
+  it('409/422 后 GET 失败：返回 api 失败并带原 PUT 错误详情', async () => {
+    const putFile = vi.fn(async () => {
+      throw new GithubError("GitHub 422：sha wasn't supplied", 422, "sha wasn't supplied")
+    })
+    const getFileContent = vi.fn(async () => {
+      throw new GithubError('GitHub 404：Not Found', 404)
+    })
+    const { session } = makeSession(() =>
+      targetOf(fakeClient({ putFile, getFileContent }))
+    )
+
+    expect(await session.createNote('远端未知.md')).toEqual({
+      kind: 'api',
+      detail: "GitHub 422：sha wasn't supplied"
+    })
+  })
+
+  it('writeBackEnabled 关闭：createNote 被拒且不发请求', async () => {
+    const putFile = vi.fn()
+    const { session } = makeSession(() =>
+      writeTarget({
+        token: 'ghp_test_dummy',
+        owner: 'me',
+        repo: 'fixtures',
+        writeBackEnabled: false
+      })
+    )
+
+    expect(await session.createNote('新篇.md')).toEqual({
+      kind: 'forbidden',
+      detail: 'not-configured'
+    })
+    expect(putFile).not.toHaveBeenCalled()
+    expect(await getFile('新篇.md')).toBeUndefined()
+  })
+
+  it('新建进行中重入返回 busy；超时按网络错误返回并复位 creating', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const putFile = vi.fn(() => new Promise<never>(() => {}))
+    const { session } = makeSession(() => targetOf(fakeClient({ putFile })))
+
+    const pending = session.createNote('a.md')
+    await waitForPut(putFile)
+    expect(session.creating()).toBe(true)
+    expect(await session.createNote('b.md')).toEqual({ kind: 'busy' })
+
+    await vi.advanceTimersByTimeAsync(SAVE_TIMEOUT_MS)
+    expect(await pending).toEqual({ kind: 'network', detail: '请求超时' })
+    expect(session.creating()).toBe(false)
+    expect(putFile).toHaveBeenCalledTimes(1)
   })
 })
