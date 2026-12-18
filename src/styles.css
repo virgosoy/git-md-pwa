@@ -175,6 +175,10 @@ body::before {
   color: var(--muted);
 }
 
+.field__hint--error {
+  color: var(--danger);
+}
+
 .field__input {
   background: var(--surface);
   color: var(--fg);
@@ -799,4 +803,24 @@ mark.search-hit {
   color: var(--muted);
   font-size: 0.85rem;
   overflow-wrap: anywhere;
+}
+
+/* 31 · 速记弹层 */
+.quick-note__input {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 7rem;
+  resize: vertical;
+  padding: 0.55rem 0.7rem;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  color: var(--fg);
+  font-size: 1rem;
+  font-family: inherit;
+}
+
+.quick-note__input:focus {
+  outline: none;
+  border-color: var(--accent, var(--border));
 }

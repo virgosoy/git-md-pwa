@@ -4,6 +4,10 @@ import { DEFAULT_SETTINGS, loadSettings, saveSettings } from './store'
 import type { ThemeMode } from '../theme/theme'
 import { formatAgo } from '../updates/format'
 import { StorageUsage } from '../storage/StorageUsage'
+import {
+  normalizeQuickNoteAppendPath,
+  normalizeQuickNoteNewDir
+} from '../quickNote/quickNote'
 
 /** AppSettings 中的布尔开关键（bindCheck 只对这些键开放） */
 type BooleanKey = { [K in keyof AppSettings]: AppSettings[K] extends boolean ? K : never }[keyof AppSettings]
@@ -167,6 +171,69 @@ export function SettingsView({
         <p class="field__hint">
           本机有 {draftCount} 份未提交草稿；关闭回写不会删除它们，再次开启可继续。
         </p>
+      )}
+
+      <label class="field field--row">
+        <input
+          type="checkbox"
+          checked={form.quickNoteEnabled}
+          disabled={!loaded}
+          onChange={bindCheck('quickNoteEnabled')}
+        />
+        <span>
+          速记：首页提供 📝 一键把文字/链接存为新笔记或追加到固定笔记（默认关闭；需要 Contents:
+          Read and write 的令牌，不依赖回写开关）
+        </span>
+      </label>
+      {form.quickNoteEnabled && (
+        <>
+          <label class="field">
+            <span class="field__label">速记 · 新笔记目录</span>
+            <input
+              class="field__input"
+              type="text"
+              aria-label="速记新笔记目录"
+              autocomplete="off"
+              spellcheck={false}
+              placeholder="quick-note/"
+              value={form.quickNoteNewDir}
+              disabled={!loaded}
+              onInput={bindText('quickNoteNewDir')}
+            />
+            <span class="field__hint">
+              每次保存在该目录下新建一篇笔记，文件名取首行内容（重名加时间戳）；多级用 / 分隔；留空=不提供「存为新笔记」。
+            </span>
+            {form.quickNoteNewDir.trim() !== '' &&
+              normalizeQuickNoteNewDir(form.quickNoteNewDir).error && (
+                <span class="field__hint field__hint--error">
+                  {normalizeQuickNoteNewDir(form.quickNoteNewDir).error}
+                </span>
+              )}
+          </label>
+          <label class="field">
+            <span class="field__label">速记 · 追加目标文件</span>
+            <input
+              class="field__input"
+              type="text"
+              aria-label="速记追加目标文件"
+              autocomplete="off"
+              spellcheck={false}
+              placeholder="quick-note/quick-note.md"
+              value={form.quickNoteAppendPath}
+              disabled={!loaded}
+              onInput={bindText('quickNoteAppendPath')}
+            />
+            <span class="field__hint">
+              固定追加到这篇笔记末尾（文件不存在时首次自动创建）；未写 .md 会自动补上；留空=不提供「追加」。
+            </span>
+            {form.quickNoteAppendPath.trim() !== '' &&
+              normalizeQuickNoteAppendPath(form.quickNoteAppendPath).error && (
+                <span class="field__hint field__hint--error">
+                  {normalizeQuickNoteAppendPath(form.quickNoteAppendPath).error}
+                </span>
+              )}
+          </label>
+        </>
       )}
 
       <label class="field field--row">

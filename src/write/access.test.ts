@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { githubTarget, writeTarget } from './access'
+import { githubTarget, quickNoteTarget, writeTarget } from './access'
 
 const base = {
   token: 'ghp_test_dummy',
@@ -37,5 +37,21 @@ describe('githubTarget / writeTarget', () => {
     expect(full).not.toBeNull()
     expect(full?.repo).toEqual({ owner: 'me', repo: 'fixtures' })
     expect(typeof full?.client.getFileContent).toBe('function')
+  })
+
+  it('quickNoteTarget 要求 quickNoteEnabled + token + owner/repo，不要求 writeBackEnabled', () => {
+    const qbase = { ...base, quickNoteEnabled: true, writeBackEnabled: false }
+    expect(quickNoteTarget(null)).toBeNull()
+    expect(quickNoteTarget(undefined)).toBeNull()
+    expect(quickNoteTarget({ ...qbase, quickNoteEnabled: false })).toBeNull()
+    expect(quickNoteTarget({ ...qbase, token: '' })).toBeNull()
+    expect(quickNoteTarget({ ...qbase, owner: '' })).toBeNull()
+    expect(quickNoteTarget({ ...qbase, repo: '' })).toBeNull()
+
+    // 回写关闭不影响速记
+    const ok = quickNoteTarget(qbase)
+    expect(ok).not.toBeNull()
+    expect(ok?.repo).toEqual({ owner: 'me', repo: 'fixtures' })
+    expect(typeof ok?.client.putFile).toBe('function')
   })
 })

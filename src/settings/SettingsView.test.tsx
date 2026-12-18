@@ -144,6 +144,69 @@ describe('SettingsView 反向链接开关（29）', () => {
   })
 })
 
+describe('SettingsView 速记开关与目的地（31）', () => {
+  beforeEach(async () => {
+    await wipeDb()
+  })
+  afterEach(() => {
+    document.body.innerHTML = ''
+    vi.unstubAllGlobals()
+  })
+
+  it('默认关闭且不显示目的地字段；勾选后露出默认值 quick-note/ 与 quick-note/quick-note.md，修改保存落盘', async () => {
+    await saveSettings({ owner: 'me', repo: 'fixtures' })
+    installFakeCaches([])
+    const c = document.createElement('div')
+    document.body.appendChild(c)
+    render(<SettingsView onClose={() => {}} />, c)
+
+    const label = [...c.querySelectorAll('label')].find((l) =>
+      (l.textContent ?? '').includes('速记：首页提供 📝')
+    )
+    expect(label).toBeTruthy()
+    const box = label!.querySelector('input[type="checkbox"]') as HTMLInputElement
+    await waitFor(() => !box.disabled)
+    expect(box.checked).toBe(false)
+    expect(c.querySelector('input[aria-label="速记新笔记目录"]')).toBeNull()
+
+    box.click()
+    await waitFor(() => c.querySelector('input[aria-label="速记新笔记目录"]') != null)
+    const dirInput = c.querySelector('input[aria-label="速记新笔记目录"]') as HTMLInputElement
+    const appendInput = c.querySelector(
+      'input[aria-label="速记追加目标文件"]'
+    ) as HTMLInputElement
+    expect(dirInput.value).toBe('quick-note/')
+    expect(appendInput.value).toBe('quick-note/quick-note.md')
+
+    dirInput.value = 'notes/'
+    dirInput.dispatchEvent(new Event('input', { bubbles: true }))
+    appendInput.value = 'notes/inbox'
+    appendInput.dispatchEvent(new Event('input', { bubbles: true }))
+    await new Promise((r) => setTimeout(r, 0))
+    ;(c.querySelector('button[type="submit"]') as HTMLButtonElement).click()
+    await waitFor(() => (c.textContent ?? '').includes('已保存'))
+
+    const s = await loadSettings()
+    expect(s.quickNoteEnabled).toBe(true)
+    expect(s.quickNoteNewDir).toBe('notes/')
+    expect(s.quickNoteAppendPath).toBe('notes/inbox')
+  })
+
+  it('非法路径就地提示', async () => {
+    await saveSettings({ owner: 'me', repo: 'fixtures', quickNoteEnabled: true })
+    installFakeCaches([])
+    const c = document.createElement('div')
+    document.body.appendChild(c)
+    render(<SettingsView onClose={() => {}} />, c)
+
+    await waitFor(() => c.querySelector('input[aria-label="速记新笔记目录"]') != null)
+    const dirInput = c.querySelector('input[aria-label="速记新笔记目录"]') as HTMLInputElement
+    dirInput.value = '../escape'
+    dirInput.dispatchEvent(new Event('input', { bubbles: true }))
+    await waitFor(() => (c.textContent ?? '').includes('目录名不能是 . 或 ..'))
+  })
+})
+
 describe('SettingsView 回写开关（26）', () => {
   beforeEach(async () => {
     await wipeDb()

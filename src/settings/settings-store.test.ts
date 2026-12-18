@@ -20,6 +20,9 @@ describe('settingsStore', () => {
     expect(s).toEqual(DEFAULT_SETTINGS)
     expect(s.autoSync).toBe(true)
     expect(s.writeBackEnabled).toBe(false)
+    expect(s.quickNoteEnabled).toBe(false)
+    expect(s.quickNoteNewDir).toBe('quick-note/')
+    expect(s.quickNoteAppendPath).toBe('quick-note/quick-note.md')
     expect(s.autoDownloadAssets).toBe(true)
     expect(s.renderMath).toBe(false)
     expect(s.renderMermaid).toBe(false)
@@ -44,6 +47,9 @@ describe('settingsStore', () => {
       repo: 'fixtures',
       autoSync: false,
       writeBackEnabled: true,
+      quickNoteEnabled: true,
+      quickNoteNewDir: 'notes/',
+      quickNoteAppendPath: 'notes/inbox.md',
       autoDownloadAssets: false,
       renderMath: true,
       renderMermaid: true,
@@ -60,6 +66,9 @@ describe('settingsStore', () => {
       repo: 'fixtures',
       autoSync: false,
       writeBackEnabled: true,
+      quickNoteEnabled: true,
+      quickNoteNewDir: 'notes/',
+      quickNoteAppendPath: 'notes/inbox.md',
       autoDownloadAssets: false,
       renderMath: true,
       renderMermaid: true,
@@ -88,6 +97,9 @@ describe('settingsStore', () => {
       repo: 'c',
       autoSync: false,
       writeBackEnabled: false,
+      quickNoteEnabled: false,
+      quickNoteNewDir: 'quick-note/',
+      quickNoteAppendPath: 'quick-note/quick-note.md',
       autoDownloadAssets: true,
       renderMath: false,
       renderMermaid: false,

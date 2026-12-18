@@ -18,6 +18,12 @@ export interface AppSettings {
   autoSync: boolean
   /** 回写开关，默认关；开启后允许编辑现有笔记并提交回仓库 */
   writeBackEnabled: boolean
+  /** 速记开关，默认关；独立于回写开关，仍需读写令牌 */
+  quickNoteEnabled: boolean
+  /** 速记 · 新笔记目录（相对仓库路径；末尾 / 可用可无）；空串=未配置 */
+  quickNoteNewDir: string
+  /** 速记 · 追加目标文件（相对仓库路径）；空串=未配置 */
+  quickNoteAppendPath: string
   /**
    * 打开笔记时自动下载图片/附件资源（默认开）；关=只显示已缓存，
    * 未缓存的不联网（点单个或「全下」才下载）
@@ -45,6 +51,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   repo: '',
   autoSync: true,
   writeBackEnabled: false,
+  quickNoteEnabled: false,
+  quickNoteNewDir: 'quick-note/',
+  quickNoteAppendPath: 'quick-note/quick-note.md',
   autoDownloadAssets: true,
   theme: 'dark',
   renderMath: false,
