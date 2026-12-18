@@ -1,6 +1,6 @@
 Status: implemented
 Type: task
-Note: 本地 refactor/30-write-session 实施（2026-12-17），尚未 push；部署后补 Deployed。
+Deployed: v0.7.0+dcabf5b
 
 # 30 · P2 回写会话：把 App 内联的回写编排收成深模块（含写权限门控）
 

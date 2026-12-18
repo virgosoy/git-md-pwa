@@ -1,6 +1,6 @@
 Status: implemented
 Type: task
-Deployed: v0.5.0+4d76209
+Deployed: v0.7.0+dcabf5b
 
 # 27 · P2 新建笔记：在手机上创建 Markdown 文件并提交回私有仓库
 

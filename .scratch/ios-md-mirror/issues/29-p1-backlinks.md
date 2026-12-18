@@ -1,6 +1,6 @@
 Status: implemented
 Type: task
-Note: 本地 65a3ccc（tag v0.6.0），尚未 push；部署后补 Deployed。
+Deployed: v0.7.0+dcabf5b
 
 # 29 · P1 反向链接：在笔记末尾列出引用它的来源笔记
 
