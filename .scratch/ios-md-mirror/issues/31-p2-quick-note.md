@@ -1,5 +1,6 @@
-Status: open
+Status: implemented
 Type: task
+Note: 本地实施（2026-12-18），尚未 push；部署后补 Deployed。
 
 # 31 · P2 速记：一键把文字/链接存为新笔记或追加到固定笔记
 
