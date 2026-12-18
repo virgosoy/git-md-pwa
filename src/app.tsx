@@ -8,8 +8,16 @@ import { EditorView } from './editor/EditorView'
 import { ConflictPanel } from './write/ConflictPanel'
 import { NewNotePanel } from './write/NewNotePanel'
 import type { NewNoteInput } from './write/NewNotePanel'
-import { githubTarget, writeTarget } from './write/access'
+import { githubTarget, quickNoteTarget, writeTarget } from './write/access'
 import type { WriteTarget } from './write/access'
+import { QuickNotePanel } from './quickNote/QuickNotePanel'
+import { useQuickNote } from './quickNote/useQuickNote'
+import {
+  normalizeQuickNoteAppendPath,
+  normalizeQuickNoteNewDir
+} from './quickNote/quickNote'
+import { quickNoteErrorText, quickNoteSavedText } from './quickNote/messages'
+import type { QuickNoteOutcome } from './quickNote/session'
 import { deriveDirectories, resolveNoteTarget } from './write/newNote'
 import { listDraftPaths, loadDraft } from './write/draft'
 import type { DraftRecord } from './write/draft'
@@ -83,6 +91,11 @@ export function App() {
   // 27 · 新建笔记弹层（入口只在本页顶栏；失败保留弹层与输入）
   const [newNoteOpen, setNewNoteOpen] = useState(false)
   const [newNoteError, setNewNoteError] = useState<string | null>(null)
+  // 31 · 速记弹层：输入文字/链接，一键存为新笔记或追加到固定笔记
+  const [quickNoteOpen, setQuickNoteOpen] = useState(false)
+  const [quickNoteError, setQuickNoteError] = useState<string | null>(null)
+  const settingsRef = useRef<AppSettings | null>(null)
+  settingsRef.current = settings
   // 30 · 回写会话：写权限门控（writeTarget != null）同时用于 UI 与写命令；
   // hook 暴露会话快照与命令，草稿防抖/重入守卫/冲突状态都归核心
   const writeAccess = writeTarget(settings)
@@ -96,6 +109,17 @@ export function App() {
     onDraftError: () => setNotice('草稿保存失败，请勿离开页面')
   })
   const { flush: flushDraft } = write
+  // 31 · 速记：独立于回写开关，需要读写令牌 + owner/repo
+  const quickNoteAccess = quickNoteTarget(settings)
+  const quickNoteAccessRef = useRef<WriteTarget | null>(null)
+  quickNoteAccessRef.current = quickNoteAccess
+  const quickNote = useQuickNote({
+    target: () => quickNoteAccessRef.current,
+    config: () => ({
+      newDir: settingsRef.current?.quickNoteNewDir ?? '',
+      appendPath: settingsRef.current?.quickNoteAppendPath ?? ''
+    })
+  })
   const readerScrollRef = useRef(0)
   // 「本次会话记住上次目录」（不写入设置）
   const lastNewNoteDir = useRef('/')
@@ -138,8 +162,6 @@ export function App() {
   }, [flushDraft])
 
   // 同步状态（票 04）
-  const settingsRef = useRef<AppSettings | null>(null)
-  settingsRef.current = settings
   const [syncStatus, setSyncStatus] = useState<'syncing' | 'synced' | 'failed'>('synced')
   const [syncFail, setSyncFail] = useState<{ kind: SyncFailKind; message: string } | null>(
     null
@@ -462,6 +484,42 @@ export function App() {
     if (text) setNewNoteError(text)
   }
 
+  // ── 31 · 速记：输入文字/链接，一键存为新笔记或追加到固定笔记 ─────────
+
+  function openQuickNote(): void {
+    setQuickNoteError(null)
+    setQuickNoteOpen(true)
+  }
+
+  function closeQuickNote(): void {
+    if (quickNote.busy) return
+    setQuickNoteOpen(false)
+    setQuickNoteError(null)
+  }
+
+  async function settleQuickNote(outcome: QuickNoteOutcome): Promise<void> {
+    if (outcome.kind === 'busy') return
+    if (outcome.kind === 'saved') {
+      setQuickNoteOpen(false)
+      setQuickNoteError(null)
+      setNotice(quickNoteSavedText(outcome))
+      await refreshFiles()
+      return
+    }
+    const text = quickNoteErrorText(outcome)
+    if (text) setQuickNoteError(text)
+  }
+
+  async function handleQuickSaveNew(text: string): Promise<void> {
+    setQuickNoteError(null)
+    await settleQuickNote(await quickNote.saveNew(text))
+  }
+
+  async function handleQuickAppend(text: string): Promise<void> {
+    setQuickNoteError(null)
+    await settleQuickNote(await quickNote.append(text))
+  }
+
   // ── 26 · 回写：编辑器、提交与冲突 ─────────────────────────────────────
 
   async function openEditor(): Promise<void> {
@@ -623,6 +681,18 @@ export function App() {
   // 回写开关 + 令牌 + owner/repo 齐全才露出编辑能力；与写命令门控同源（writeTarget），
   // 缺仓库信息时不显示「＋」/✏️（否则点开才在弹层里报错）。>1MB 的笔记点 ✏️ 时提示只读
   const writeUi = writeAccess != null
+  // 31 · 速记：开关开启即露出入口；缺令牌/仓库时弹层提示并禁用保存
+  const quickNoteEnabled = settings?.quickNoteEnabled ?? false
+  const quickNewCheck = normalizeQuickNoteNewDir(settings?.quickNoteNewDir ?? '')
+  const quickAppendCheck = normalizeQuickNoteAppendPath(settings?.quickNoteAppendPath ?? '')
+  const quickNewDir =
+    quickNewCheck.error == null && quickNewCheck.dir !== '' ? quickNewCheck.dir : null
+  const quickAppendPath =
+    quickAppendCheck.error == null && quickAppendCheck.path !== '' ? quickAppendCheck.path : null
+  const quickNoteDisabledReason =
+    quickNoteAccess == null
+      ? '请先在设置里填写读写令牌与仓库（速记需要 Contents: Read and write）'
+      : null
   const session = write.session
   const conflict = session?.conflict ?? null
   const canEditCurrent = writeUi && current != null
@@ -683,6 +753,11 @@ export function App() {
           <>
             <h1 class="app__title">MD 镜像</h1>
             <div class="app__actions">
+              {quickNoteEnabled && (
+                <button class="btn" aria-label="速记" onClick={openQuickNote}>
+                  📝
+                </button>
+              )}
               {writeUi && (
                 <button class="btn" aria-label="新建笔记" onClick={openNewNote}>
                   ＋
@@ -864,6 +939,20 @@ export function App() {
           onFieldChange={() => setNewNoteError(null)}
           onCancel={closeNewNote}
           onCreate={(input) => void handleCreateNote(input)}
+        />
+      )}
+
+      {quickNoteOpen && (
+        <QuickNotePanel
+          busy={quickNote.busy}
+          disabledReason={quickNoteDisabledReason}
+          newDir={quickNewDir}
+          appendPath={quickAppendPath}
+          error={quickNoteError}
+          onFieldChange={() => setQuickNoteError(null)}
+          onCancel={closeQuickNote}
+          onSaveNew={(text) => void handleQuickSaveNew(text)}
+          onAppend={(text) => void handleQuickAppend(text)}
         />
       )}
 
